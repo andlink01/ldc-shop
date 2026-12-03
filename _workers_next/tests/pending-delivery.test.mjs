@@ -73,6 +73,12 @@ test('delivery issue explanations distinguish HTTP, processing and data failures
     assert.equal(issue('supplier_http_429').key, 'rateLimited')
     assert.equal(issue('supplier_http_307').key, 'redirect')
     assert.equal(issue('supplier_processing').severity, 'processing')
+    assert.equal(issue('supplier_blocked').key, 'blocked')
+    assert.equal(issue('supplier_blocked').severity, 'attention')
+    assert.equal(issue('supplier_quantity_exceeds_limit').key, 'quantityLimit')
+    assert.equal(issue('supplier_quantity_exceeds_limit').severity, 'attention')
+    assert.equal(issue('supplier_cards_expired').key, 'cardsExpired')
+    assert.equal(issue('supplier_cards_expired').severity, 'attention')
     assert.equal(issue('supplier_invalid_response').key, 'invalidResponse')
     assert.equal(issue(null).key, 'stock')
     assert.equal(issue(null, true).key, 'waiting')
@@ -81,7 +87,7 @@ test('delivery issue explanations distinguish HTTP, processing and data failures
     assert.equal(issue('constructor').code, undefined)
     for (const locale of ['zh', 'en']) {
         const translations = f.load(`locales/${locale}.json`).inventory
-        for (const code of [null, 'supplier_http_521', 'supplier_http_400', 'supplier_invalid_response', 'supplier_processing', 'supplier_disabled']) {
+        for (const code of [null, 'supplier_http_521', 'supplier_http_400', 'supplier_invalid_response', 'supplier_processing', 'supplier_blocked', 'supplier_quantity_exceeds_limit', 'supplier_cards_expired', 'supplier_disabled']) {
             const message = translations.deliveryIssue[issue(code).key]
             assert.equal(typeof message, 'string')
             assert.ok(!message.includes('??'))

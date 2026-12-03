@@ -61,6 +61,7 @@ export function fixture(t, { env: overrides = {}, initialize = true, fetch: init
         INVENTORY_API_KEY: API_KEY, NEXT_PUBLIC_APP_URL: 'https://shop.example', ...overrides,
     };
     const invalidations = [];
+    const afterTasks = [];
     let networkFetch = initialFetch || (() => { throw new Error('Network disabled in database tests'); });
     const modules = new Map();
     const mocks = {
@@ -71,7 +72,7 @@ export function fixture(t, { env: overrides = {}, initialize = true, fetch: init
             unstable_noStore() {},
         },
         react: { cache: (fn) => fn },
-        'next/server': { after() {} },
+        'next/server': { after(task) { if (typeof task === 'function') afterTasks.push(task); } },
         ...extraMocks,
     };
     function load(relative) {
@@ -114,7 +115,13 @@ export function fixture(t, { env: overrides = {}, initialize = true, fetch: init
         rmSync(directory, { recursive: true, force: true });
     });
     return {
-        ...driver, schema, queries, load, env, invalidations, isDocker,
+        ...driver, schema, queries, load, env, invalidations, afterTasks, isDocker,
+        async flushAfter() {
+            while (afterTasks.length) {
+                const task = afterTasks.shift();
+                await task();
+            }
+        },
         setFetch(fn) { networkFetch = fn; },
         reload(relative) {
             modules.delete(path.join(root, 'src', relative + '.ts'));

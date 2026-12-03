@@ -1,8 +1,10 @@
-type IssueKey = 'stock' | 'processing' | 'waiting' | 'disabled' | 'url' | 'endpointChanged' |
-    'invalidResponse' | 'duplicateCard' | 'requestFailed' | 'unauthorized' | 'rateLimited' | 'unavailable' | 'redirect' | 'http'
+type IssueKey = 'stock' | 'processing' | 'blocked' | 'waiting' | 'disabled' | 'url' | 'endpointChanged' |
+    'quantityLimit' | 'cardsExpired' | 'invalidResponse' | 'duplicateCard' | 'requestFailed' | 'unauthorized' | 'rateLimited' | 'unavailable' | 'redirect' | 'http'
 
 const KNOWN_ISSUES: Record<string, IssueKey> = {
     supplier_processing: 'processing', supplier_request_in_progress: 'processing',
+    supplier_blocked: 'blocked', supplier_quantity_exceeds_limit: 'quantityLimit',
+    supplier_cards_expired: 'cardsExpired',
     supplier_waiting_for_cards: 'waiting', supplier_disabled: 'disabled',
     supplier_url_invalid: 'url', supplier_endpoint_changed: 'endpointChanged',
     supplier_invalid_response: 'invalidResponse', supplier_duplicate_card: 'duplicateCard',

@@ -38,32 +38,57 @@ export async function POST(request: Request) {
     const startedAt = Date.now();
     await ensureDatabaseInitialized();
     try { await backfillProductAggregatesOnce() } catch { console.error("[cron-cleanup] aggregate backfill deferred") }
+
+    const failedSteps: string[] = [];
     const [cardsResult, ordersResult] = await Promise.allSettled([
         cleanupExpiredCardsIfNeeded(CARD_CLEANUP_THROTTLE_MS),
         cancelExpiredOrders(),
     ]);
 
-    const durationMs = Date.now() - startedAt;
-
-    if (cardsResult.status === "rejected" || ordersResult.status === "rejected") {
-        console.error("[cron-cleanup] failed", {
-            cardsError: cardsResult.status === "rejected" ? String(cardsResult.reason) : null,
-            ordersError: ordersResult.status === "rejected" ? String(ordersResult.reason) : null,
-        });
-
-        return NextResponse.json(
-            { success: false, error: "cleanup_failed", durationMs },
-            { status: 500 }
-        );
+    if (cardsResult.status === "rejected") {
+        failedSteps.push("cards_cleanup");
+        console.error("[cron-cleanup] cards cleanup failed");
+    }
+    if (ordersResult.status === "rejected") {
+        failedSteps.push("orders_cleanup");
+        console.error("[cron-cleanup] orders cleanup failed");
     }
 
-    return NextResponse.json({
-        success: true,
-        durationMs: Date.now() - startedAt,
-        cardsCleanupRan: cardsResult.value,
-        cancelledOrderCount: ordersResult.value.length,
-        fulfillment: await fulfillPendingOrders(undefined, 50),
-        expiryAlerts: await enqueueExpiryAlerts(),
-        notifications: await processInventoryEvents(),
-    });
+    let fulfillment: Awaited<ReturnType<typeof fulfillPendingOrders>> | null = null;
+    try {
+        fulfillment = await fulfillPendingOrders(undefined, 50);
+    } catch {
+        failedSteps.push("fulfillment");
+        console.error("[cron-cleanup] fulfillment failed");
+    }
+
+    let expiryAlerts: Awaited<ReturnType<typeof enqueueExpiryAlerts>> | null = null;
+    try {
+        expiryAlerts = await enqueueExpiryAlerts();
+    } catch {
+        failedSteps.push("expiry_alerts");
+        console.error("[cron-cleanup] expiry alerts failed");
+    }
+
+    let notifications: Awaited<ReturnType<typeof processInventoryEvents>> | null = null;
+    try {
+        notifications = await processInventoryEvents();
+    } catch {
+        failedSteps.push("notifications");
+        console.error("[cron-cleanup] inventory events failed");
+    }
+
+    const durationMs = Date.now() - startedAt;
+    const payload = {
+        success: failedSteps.length === 0,
+        ...(failedSteps.length ? { error: "cleanup_failed", failedSteps } : {}),
+        durationMs,
+        cardsCleanupRan: cardsResult.status === "fulfilled" ? cardsResult.value : null,
+        cancelledOrderCount: ordersResult.status === "fulfilled" ? ordersResult.value.length : null,
+        fulfillment,
+        expiryAlerts,
+        notifications,
+    };
+
+    return NextResponse.json(payload, { status: failedSteps.length ? 500 : 200 });
 }

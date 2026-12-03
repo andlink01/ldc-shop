@@ -827,3 +827,26 @@ test('the deployed Worker refuses every administrator action and export to visit
     await f.database.prepare('INSERT INTO orders (order_id, product_id, product_name, amount, status, user_id, username, card_key, trade_no) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind('GUARDED', 'product', 'Product', '3', 'delivered', 'owner', 'audit-admin', 'GUARDED-PRODUCTION-KEY', 'T1').run()
     await assertAdminSurfaceIsClosed(f)
 })
+
+test('inventory API returns 201 immediately and delivers waiting paid orders via production background recovery', async t => {
+    const f = await setup(t)
+    await f.database.prepare('INSERT INTO orders (order_id, product_id, product_name, amount, status, user_id, username, paid_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind('ASYNC-RESTOCK-ORDER', 'product', 'Production test product', '3', 'paid', 'owner', 'audit-admin', Date.now(), Date.now()).run()
+    const created = await f.action('createInventoryKey', '/admin/inventory-api', [{ name: 'Async restock', productIds: ['product'], canRead: true, canWrite: true, expiresAt: null }], f.sessionCookie)
+    assert.equal(created.result?.success, true, created.body)
+    const response = await f.request('/api/v1/products/product/cards', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${created.result.token}`, 'Content-Type': 'application/json', 'Idempotency-Key': 'async-restock-batch' },
+        body: JSON.stringify({ cards: ['ASYNC-RESTOCK-CARD'] }),
+    })
+    assert.equal(response.status, 201)
+    assert.equal((await response.json()).data.added, 1)
+    let row
+    for (let attempt = 0; attempt < 40; attempt++) {
+        row = (await f.database.prepare('SELECT status, card_key FROM orders WHERE order_id = ?').bind('ASYNC-RESTOCK-ORDER').all()).results[0]
+        if (row.status === 'delivered') break
+        await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    assert.equal(row.status, 'delivered')
+    assert.equal(row.card_key, 'ASYNC-RESTOCK-CARD')
+})

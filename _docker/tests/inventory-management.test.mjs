@@ -52,12 +52,16 @@ test('disabled or expired keys reject access and their errors are audited withou
     assert.ok(!JSON.stringify(logs).includes('PRIVATE-CARD'))
 })
 
-test('imports recover paid orders and retries log zero new cards with separate key namespaces', async t => {
+test('imports schedule paid-order recovery without blocking receipts and retries log zero new cards', async t => {
     const f = await setup(t)
     await f.db.insert(f.schema.orders).values({ orderId: 'waiting', productId: 'one', productName: 'One', amount: '1', status: 'paid' })
     const { token } = await f.createManagedInventoryKey(keyInput(), 'admin')
     assert.equal((await f.addInventoryCards(request(token, { cards: ['PRIVATE-CARD'] }), context('one'))).status, 201)
+    assert.equal((await f.db.select().from(f.schema.orders))[0].status, 'paid')
+    assert.equal(f.afterTasks.length, 1)
     assert.equal((await f.addInventoryCards(request(token, { cards: ['PRIVATE-CARD'] }), context('one'))).status, 200)
+    assert.equal(f.afterTasks.length, 2)
+    await f.flushAfter()
     const delivered = (await f.db.select().from(f.schema.orders))[0]
     assert.equal(delivered.status, 'delivered')
     assert.equal(delivered.cardKey, 'PRIVATE-CARD')

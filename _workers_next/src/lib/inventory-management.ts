@@ -1,3 +1,4 @@
+import { after } from 'next/server'
 import { db, dbRun } from '@/lib/db'
 import { inventoryApiKeys, products } from '@/lib/db/schema'
 import { ensureDatabaseInitialized, recalcProductAggregates } from '@/lib/db/queries'
@@ -73,6 +74,10 @@ export async function recoverAfterRestock(productId: string) {
     try { await recalcProductAggregates(productId) } catch { console.error('[inventory] aggregate refresh deferred') }
     invalidateInventory(productId)
     scheduleInventoryEvents()
+}
+
+export function scheduleRecoverAfterRestock(productId: string) {
+    try { after(() => recoverAfterRestock(productId)) } catch { /* Cron recovers pending orders if no request context exists. */ }
 }
 
 export async function changeCardExpiry(productId: string, cardIds: number[], expiresAt: string | null) {

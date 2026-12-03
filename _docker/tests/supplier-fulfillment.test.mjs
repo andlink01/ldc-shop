@@ -163,3 +163,72 @@ test('ordinary products still require stock; points and order writes roll back o
     assert.equal((await f.db.select().from(f.schema.loginUsers))[0].points, 10)
     assert.equal((await f.db.select().from(f.schema.orders)).length, 0)
 })
+
+test('HTTP 202 blocked status reports supplier_blocked and keeps the same request ID until cleared', async t => {
+    const f = await setup(t)
+    await paid(f)
+    const ids = []
+    let step = 0
+    f.setFetch(async (_, options) => {
+        const body = JSON.parse(options.body)
+        ids.push(body.requestId)
+        step++
+        if (step === 1) return Response.json({ success: true, requestId: body.requestId, status: 'blocked', detail: 'SECRET-UPSTREAM-NOTE' }, { status: 202 })
+        if (step === 2) return new Response('not-json', { status: 202 })
+        if (step === 3) return new Response('x'.repeat(9000), { status: 202 })
+        return success(body.requestId)
+    })
+    const blocked = await f.procureOrderCards('order')
+    assert.equal(blocked.done, false)
+    assert.equal(blocked.error, 'supplier_blocked')
+    assert.equal((await f.db.select().from(f.schema.supplierRequests))[0].error, 'supplier_blocked')
+    const invalid202 = await f.procureOrderCards('order')
+    assert.equal(invalid202.done, false)
+    assert.equal(invalid202.error, 'supplier_processing')
+    const oversized202 = await f.procureOrderCards('order')
+    assert.equal(oversized202.done, false)
+    assert.equal(oversized202.error, 'supplier_processing')
+    assert.equal((await f.procureOrderCards('order')).done, true)
+    assert.equal(new Set(ids).size, 1)
+    assert.equal((await f.db.select().from(f.schema.orders))[0].status, 'delivered')
+})
+
+test('legacy orders exceeding 100 items refuse on-demand requests while still delivering if stocked manually', async t => {
+    const f = await setup(t)
+    await f.db.insert(f.schema.orders).values({ orderId: 'large-legacy', productId: 'product', productName: 'Product', quantity: 101, amount: '101', status: 'paid', userId: 'user' })
+    let calls = 0
+    f.setFetch(async () => { calls++; throw new Error('must not call supplier for >100 items') })
+    const refused = await f.procureOrderCards('large-legacy')
+    assert.equal(refused.done, false)
+    assert.equal(refused.error, 'supplier_quantity_exceeds_limit')
+    assert.equal(calls, 0)
+    await f.dbBatchRaw(Array.from({ length: 101 }, (_, i) => ({
+        sql: 'INSERT INTO cards (product_id, card_key) VALUES (?, ?)',
+        params: ['product', `MANUAL-${i}`],
+    })))
+    assert.equal((await f.procureOrderCards('large-legacy')).done, true)
+    assert.equal(calls, 0)
+    assert.equal((await f.db.select().from(f.schema.orders))[0].status, 'delivered')
+})
+
+test('expired procured cards report supplier_cards_expired without repurchasing until stock is added', async t => {
+    const f = await setup(t)
+    await paid(f, 'expiring', 2)
+    let calls = 0
+    f.setFetch(async (_, options) => { calls++; return success(JSON.parse(options.body).requestId, `CARD-${calls}`) })
+    assert.equal((await f.procureOrderCards('expiring', 1)).done, false)
+    assert.equal(calls, 1)
+    await f.db.update(f.schema.cards).set({ expiresAt: new Date(Date.now() - 1000) })
+    const expiredFirst = await f.procureOrderCards('expiring', 1)
+    assert.equal(expiredFirst.done, false)
+    assert.equal(expiredFirst.error, 'supplier_cards_expired')
+    assert.equal(calls, 2)
+    const expiredSecond = await f.procureOrderCards('expiring', 1)
+    assert.equal(expiredSecond.done, false)
+    assert.equal(expiredSecond.error, 'supplier_cards_expired')
+    assert.equal(calls, 2)
+    await f.db.insert(f.schema.cards).values({ productId: 'product', cardKey: 'REPLACEMENT-CARD' })
+    assert.equal((await f.procureOrderCards('expiring', 1)).done, true)
+    assert.equal(calls, 2)
+    assert.equal((await f.db.select().from(f.schema.orders))[0].status, 'delivered')
+})

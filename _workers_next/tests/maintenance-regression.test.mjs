@@ -412,3 +412,35 @@ test('refund verification cannot release an active request or accept a different
     assert.equal((await f.db.select().from(f.schema.orders))[0].status, 'paid')
     assert.equal((await f.db.select().from(f.schema.loginUsers))[0].points, 10)
 })
+
+test('cron cleanup continues fulfillment and supplier queue even when expired-order cleanup fails', async t => {
+    const f = fixture(t, { env: { CRON_CLEANUP_TOKEN: 'isolated-cron-token' }, mocks: {
+        'next/server': { NextResponse, after() {} },
+    } })
+    await f.ready
+    await f.db.insert(f.schema.products).values({ id: 'on-demand', name: 'On demand', price: '3' })
+    await f.load('lib/card-api').saveProductCardApiConfig('on-demand', { enabled: true, mode: 'on_demand', url: 'https://supplier.example/cards', token: 'ISOLATED-TOKEN' })
+    await f.db.insert(f.schema.orders).values([
+        { orderId: 'expired-pending', productId: 'on-demand', productName: 'On demand', amount: '3', status: 'pending', createdAt: new Date(Date.now() - 3_600_000) },
+        { orderId: 'paid-procure', productId: 'on-demand', productName: 'On demand', amount: '3', status: 'paid', createdAt: new Date() },
+    ])
+    await f.db.insert(f.schema.inventoryEvents).values({
+        eventId: 'supplier:paid-procure', kind: 'supplier', orderId: 'paid-procure', productId: 'on-demand', createdAt: new Date(0), nextAttemptAt: new Date(0),
+    })
+    await f.dbRun(sql.raw("CREATE TRIGGER fail_cancel BEFORE UPDATE ON orders WHEN NEW.order_id = 'expired-pending' AND NEW.status = 'cancelled' BEGIN SELECT RAISE(ABORT, 'simulated cleanup failure'); END;"))
+    f.setFetch(async (_, options) => {
+        const body = JSON.parse(options.body)
+        return Response.json({ success: true, requestId: body.requestId, data: { cardKey: 'CRON-ISOLATED-CARD' } })
+    })
+    const response = await f.load('app/api/internal/cron/cleanup/route').POST(new Request('https://shop.example/api/internal/cron/cleanup', {
+        method: 'POST', headers: { 'x-cron-cleanup-token': 'isolated-cron-token' },
+    }))
+    assert.equal(response.status, 500)
+    const payload = await response.json()
+    assert.equal(payload.success, false)
+    assert.deepEqual(payload.failedSteps, ['orders_cleanup'])
+    assert.equal(payload.notifications.completed, 1)
+    const delivered = await f.db.query.orders.findFirst({ where: eq(f.schema.orders.orderId, 'paid-procure') })
+    assert.equal(delivered.status, 'delivered')
+    assert.equal(delivered.cardKey, 'CRON-ISOLATED-CARD')
+})

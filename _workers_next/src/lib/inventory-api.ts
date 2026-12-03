@@ -3,7 +3,7 @@ import { db, dbBatchRaw } from '@/lib/db'
 import { inventoryImports, inventoryApiKeys, inventoryApiRequests, products } from '@/lib/db/schema'
 import { ensureDatabaseInitialized, getLiveCardStats, onDemandProductCondition } from '@/lib/db/queries'
 import { and, asc, eq, gt, like, inArray, sql } from 'drizzle-orm'
-import { hashInventoryToken, recoverAfterRestock } from '@/lib/inventory-management'
+import { hashInventoryToken, scheduleRecoverAfterRestock } from '@/lib/inventory-management'
 import { revalidatePath, revalidateTag } from 'next/cache'
 import type { SqlStatement } from '@/lib/db/contracts'
 import { INFINITE_STOCK, RESERVATION_TTL_MS } from '@/lib/constants'
@@ -226,10 +226,10 @@ export async function addInventoryCards(request: Request, context: ProductContex
         const hash = await digest(JSON.stringify({ productId: product.id, ...payload }))
         const payloadHash = Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('')
         const receipt = () => db.query.inventoryImports.findFirst({ where: eq(inventoryImports.idempotencyKey, receiptKey) })
-        const reply = async (saved: { payloadHash: string; importedCount: number }, replayed: boolean) => {
+        const reply = (saved: { payloadHash: string; importedCount: number }, replayed: boolean) => {
             if (saved.payloadHash !== payloadHash) throw new ApiError(409, 'idempotency_conflict')
             invalidateStock(product.id)
-            await recoverAfterRestock(product.id)
+            scheduleRecoverAfterRestock(product.id)
             return json({ success: true, data: {
                 productId: product.id, productName: product.name,
                 added: saved.importedCount, idempotencyKey, replayed,

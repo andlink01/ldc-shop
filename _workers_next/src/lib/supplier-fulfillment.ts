@@ -6,6 +6,29 @@ import { fulfillPaidOrder, invalidateInventory } from '@/lib/fulfillment'
 import { safeOutboundHttpUrl } from '@/lib/safe-url'
 import { and, eq, sql } from 'drizzle-orm'
 
+const MAX_ON_DEMAND_QUANTITY = 100
+
+async function readBoundedJson(response: Response, limit = 32_768): Promise<unknown> {
+    const reader = response.body?.getReader()
+    if (!reader) return null
+    const chunks: Uint8Array[] = []
+    let size = 0
+    try {
+        while (true) {
+            const part = await reader.read()
+            if (part.done) break
+            size += part.value.byteLength
+            if (size > limit) { await reader.cancel(); throw new Error('Large response') }
+            chunks.push(part.value)
+        }
+    } finally { reader.releaseLock() }
+    if (!size) return null
+    const bytes = new Uint8Array(size)
+    let offset = 0
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
+    return JSON.parse(new TextDecoder().decode(bytes))
+}
+
 export async function procureOrderCards(orderId: string, maxRequests = 3) {
     await ensureDatabaseInitialized()
     const order = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId) })
@@ -15,6 +38,7 @@ export async function procureOrderCards(orderId: string, maxRequests = 3) {
     if (!config.enabled || config.mode !== 'on_demand' || !config.url) return { done: false, error: 'supplier_disabled' }
     const serverUrl = safeOutboundHttpUrl(config.url, { disallowSearch: true })
     if (!serverUrl) return { done: false, error: 'supplier_url_invalid' }
+    if (order.quantity > MAX_ON_DEMAND_QUANTITY) return { done: false, error: 'supplier_quantity_exceeds_limit' }
     let requests = 0
     for (let index = 0; index < order.quantity && requests < Math.min(5, Math.max(1, maxRequests)); index++) {
         const current = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId), columns: { status: true } })
@@ -40,27 +64,21 @@ export async function procureOrderCards(orderId: string, maxRequests = 3) {
                 'Idempotency-Key': pending.requestId, ...(config.token ? { Authorization: `Bearer ${config.token}` } : {}) },
                 body: JSON.stringify({ requestId: pending.requestId, orderId, productId: order.productId, quantity: 1, itemIndex: index }),
                 signal: AbortSignal.timeout(20_000), cache: 'no-store', redirect: 'manual' })
-            if (response.status === 202) failure = 'supplier_processing'
+            if (response.status === 202) {
+                failure = 'supplier_processing'
+                try {
+                    const accepted = await readBoundedJson(response, 8_192) as { status?: unknown } | null
+                    if (accepted && typeof accepted === 'object' && !Array.isArray(accepted) && accepted.status === 'blocked') {
+                        failure = 'supplier_blocked'
+                    }
+                } catch { /* Non-JSON or oversized 202 bodies remain supplier_processing. */ }
+            }
             else if (!response.ok) failure = `supplier_http_${response.status}`
             else {
                 // Bound the supplier response before parsing or storing any card values.
-                const reader = response.body?.getReader()
-                if (!reader) throw new Error('Missing response')
-                const chunks: Uint8Array[] = []
-                let size = 0
-                try {
-                    while (true) {
-                        const part = await reader.read()
-                        if (part.done) break
-                        size += part.value.byteLength
-                        if (size > 32_768) { await reader.cancel(); throw new Error('Large response') }
-                        chunks.push(part.value)
-                    }
-                } finally { reader.releaseLock() }
-                const bytes = new Uint8Array(size)
-                let offset = 0
-                for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
-                const payload = JSON.parse(new TextDecoder().decode(bytes)) as { success?: boolean; requestId?: string; data?: { cardKey?: string; expiresAt?: string | null } }
+                const parsed = await readBoundedJson(response, 32_768)
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Missing response')
+                const payload = parsed as { success?: boolean; requestId?: string; data?: { cardKey?: string; expiresAt?: string | null } }
                 const key = payload.data?.cardKey
                 const expiryInput = payload.data?.expiresAt
                 const validExpiry = expiryInput === undefined || expiryInput === null || (typeof expiryInput === 'string'
@@ -101,5 +119,17 @@ export async function procureOrderCards(orderId: string, maxRequests = 3) {
     }
     await recalcProductAggregates(order.productId)
     invalidateInventory(order.productId)
-    return { done: (await fulfillPaidOrder(orderId)).delivered, error: 'supplier_waiting_for_cards' }
+    if ((await fulfillPaidOrder(orderId)).delivered) return { done: true }
+    const remaining = await dbRun<{ pending: number; expired: number }>(sql`
+        SELECT
+            ${order.quantity} - COUNT(CASE WHEN sr.state = 'received' THEN 1 END) AS pending,
+            COUNT(CASE WHEN sr.state = 'received' AND c.expires_at IS NOT NULL AND c.expires_at <= ${Date.now()} THEN 1 END) AS expired
+        FROM supplier_requests sr
+        LEFT JOIN cards c ON c.id = sr.card_id
+        WHERE sr.order_id = ${orderId} AND sr.item_index >= 0 AND sr.item_index < ${order.quantity}`)
+    const summary = remaining.results[0]
+    if (summary && Number(summary.pending) <= 0 && Number(summary.expired) > 0) {
+        return { done: false, error: 'supplier_cards_expired' }
+    }
+    return { done: false, error: 'supplier_waiting_for_cards' }
 }

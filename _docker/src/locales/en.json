@@ -1063,10 +1063,13 @@
         "deliveryIssue": {
             "stock": "Waiting for valid cards. Restock and retry delivery.",
             "processing": "The supplier is processing the request. Refresh later to check the result.",
+            "blocked": "The supplier paused this purchase for manual review. The system will retry automatically once cleared, or you can retry delivery later.",
             "waiting": "Some cards are still missing. The system will continue fetching and deliver the complete order.",
             "disabled": "On-demand procurement is disabled or its URL is missing. Check the product card settings and retry.",
             "url": "The supplier URL is invalid. Correct it in card management.",
             "endpointChanged": "The supplier URL changed. Verify the original result, then update the URL on the retry delivery page, restock cards or refund the order.",
+            "quantityLimit": "Order quantity exceeds the on-demand procurement limit (100 items). Add stock manually and retry delivery, or refund the order.",
+            "cardsExpired": "Some procured cards expired before the full order was ready. The system will not repurchase automatically; add valid cards and retry delivery, or refund the order.",
             "invalidResponse": "The returned card, request ID or expiry is invalid. Ask the supplier to check the response.",
             "duplicateCard": "The supplier returned an existing card. Ask them to check the card for this request ID.",
             "requestFailed": "The request or card save failed. Check the supplier service and response; inspect Workers logs if it continues.",
