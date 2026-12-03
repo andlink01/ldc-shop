@@ -8,7 +8,7 @@ import { db, dbRun } from "@/lib/db"
 import { products, cards, orders, loginUsers } from "@/lib/db/schema"
 import { cancelExpiredOrders, cleanupExpiredCardsIfNeeded, recalcProductAggregates } from "@/lib/db/queries"
 import { generateOrderId, generateSign } from "@/lib/crypto"
-import { eq, sql, and, or, isNull, lt, gt, inArray } from "drizzle-orm"
+import { eq, sql, and, or, isNull, lt, gt, inArray, type SQL } from "drizzle-orm"
 import { cookies } from "next/headers"
 import { updateTag } from "next/cache"
 import { getProductCardApiConfig } from '@/lib/card-api'
@@ -25,23 +25,23 @@ function isMissingColumnError(error: unknown) {
     return errorString.includes('no such column') || errorString.includes('column not found') || errorString.includes('d1_column_notfound')
 }
 
-function getMaxPointDeduction(totalAmount: number, quantity: number, maxPointsDiscount: string | number | null | undefined) {
+function getMaxPointDeduction(totalCents: number, quantity: number, maxPointsDiscount: string | number | null | undefined) {
     const rawLimit = typeof maxPointsDiscount === 'string' ? maxPointsDiscount.trim() : maxPointsDiscount
     if (rawLimit === null || rawLimit === undefined || rawLimit === '') {
-        return Math.ceil(totalAmount)
+        return Math.ceil(totalCents / 100)
     }
 
-    const unitLimit = Number(rawLimit)
-    if (!Number.isFinite(unitLimit) || unitLimit < 0) {
-        return Math.ceil(totalAmount)
+    const unitLimitCents = moneyCents(rawLimit)
+    if (unitLimitCents === null || unitLimitCents < 0) {
+        return Math.ceil(totalCents / 100)
     }
 
-    const cappedAmount = Math.min(totalAmount, unitLimit * quantity)
-    if (cappedAmount >= totalAmount) {
-        return Math.ceil(totalAmount)
+    const cappedCents = Math.min(totalCents, unitLimitCents * quantity)
+    if (cappedCents >= totalCents) {
+        return Math.ceil(totalCents / 100)
     }
 
-    return Math.floor(Math.max(0, cappedAmount))
+    return Math.floor(Math.max(0, cappedCents) / 100)
 }
 
 function isValidEmail(value: string | null | undefined) {
@@ -75,6 +75,7 @@ export async function createOrder(productId: string, quantity: number = 1, email
                 purchaseLimit: true,
                 maxPointsDiscount: true,
                 isShared: true,
+                isActive: true,
                 visibilityLevel: true,
                 purchaseQuestions: true
             }
@@ -91,7 +92,7 @@ export async function createOrder(productId: string, quantity: number = 1, email
         }
     }
     const product = await getCheckoutProduct()
-    if (!product) return { success: false, error: 'buy.productNotFound' }
+    if (!product || product.isActive === false) return { success: false, error: 'buy.productNotFound' }
     const priceCents = moneyCents(product.price)
     if (priceCents === null) return { success: false, error: 'buy.productNotFound' }
     if (!Number.isSafeInteger(priceCents * quantity)) return { success: false, error: 'buy.quantityTooLarge' }
@@ -124,21 +125,27 @@ export async function createOrder(productId: string, quantity: number = 1, email
 
     // Unpaid orders reserve stock for five minutes. Bound how many one account
     // can hold or abandon so it cannot keep a product locked.
-    const unpaid = await db.select({
+    const buyerId = user.id
+    const countUnpaid = () => db.select({
         pending: sql<number>`COALESCE(SUM(CASE WHEN ${orders.status} = 'pending' THEN 1 ELSE 0 END), 0)`,
-        recent: sql<number>`COUNT(*)`,
+        recent: sql<number>`COALESCE(SUM(CASE WHEN ${orders.createdAt} > ${Date.now() - UNPAID_ORDER_WINDOW_MS} THEN 1 ELSE 0 END), 0)`,
     }).from(orders).where(and(
-        eq(orders.userId, user.id),
+        eq(orders.userId, buyerId),
         inArray(orders.status, ['pending', 'cancelled']),
-        gt(orders.createdAt, new Date(Date.now() - UNPAID_ORDER_WINDOW_MS)),
     ))
+    let unpaid = await countUnpaid()
+    if (Number(unpaid[0]?.pending || 0) >= MAX_PENDING_ORDERS_PER_USER) {
+        await cancelExpiredOrders({ userId: buyerId })
+        unpaid = await countUnpaid()
+    }
     if (Number(unpaid[0]?.pending || 0) >= MAX_PENDING_ORDERS_PER_USER || Number(unpaid[0]?.recent || 0) >= MAX_UNPAID_ORDERS_PER_HOUR) {
         return { success: false, error: 'buy.tooManyPending' }
     }
 
     // Points Calculation
     let pointsToUse = 0
-    let finalAmount = (priceCents * quantity) / 100
+    const totalCents = priceCents * quantity
+    let finalAmount = totalCents / 100
 
     if (usePoints && user?.id) {
         const userRec = await db.query.loginUsers.findFirst({
@@ -149,8 +156,8 @@ export async function createOrder(productId: string, quantity: number = 1, email
 
         if (currentPoints > 0) {
             // Logic: 1 Point = 1 Unit of currency
-            pointsToUse = Math.min(currentPoints, getMaxPointDeduction(finalAmount, quantity, product.maxPointsDiscount))
-            finalAmount = Math.max(0, finalAmount - pointsToUse)
+            pointsToUse = Math.min(currentPoints, getMaxPointDeduction(totalCents, quantity, product.maxPointsDiscount))
+            finalAmount = Math.max(0, (totalCents - pointsToUse * 100) / 100)
         }
     }
 
@@ -163,7 +170,7 @@ export async function createOrder(productId: string, quantity: number = 1, email
 
     const supplierConfig = await getProductCardApiConfig(productId)
     const onDemand = supplierConfig.enabled && supplierConfig.mode === 'on_demand' && Boolean(supplierConfig.url) && !product.isShared
-    if (onDemand && quantity > 100) return { success: false, error: 'buy.quantityTooLarge' }
+    if ((onDemand || product.isShared) && quantity > 100) return { success: false, error: 'buy.quantityTooLarge' }
     // 2. Check Stock
     const getAvailableStock = async () => {
         if (onDemand) return INFINITE_STOCK
@@ -214,23 +221,28 @@ export async function createOrder(productId: string, quantity: number = 1, email
         const currentUserEmail = resolvedDeliveryEmail || user?.email || null
 
         if (currentUserId || currentUserEmail) {
-            const userConditions = []
+            const userConditions: SQL[] = []
 
             if (currentUserId) userConditions.push(eq(orders.userId, currentUserId))
             if (currentUserEmail) userConditions.push(eq(orders.email, currentUserEmail))
 
             if (userConditions.length > 0) {
-                const countResult = await db.select({
-                    totalQuantity: sql<number>`coalesce(sum(${orders.quantity}), count(*))`
+                const countExisting = () => db.select({
+                    totalQuantity: sql<number>`coalesce(sum(${orders.quantity}), 0)`
                 })
                     .from(orders)
                     .where(and(
                         eq(orders.productId, productId),
                         or(...userConditions),
-                        or(eq(orders.status, 'paid'), eq(orders.status, 'delivered'))
+                        inArray(orders.status, ['pending', 'paid', 'delivered'])
                     ))
 
-                const existingCount = countResult[0]?.totalQuantity || 0
+                let countResult = await countExisting()
+                if (Number(countResult[0]?.totalQuantity || 0) + quantity > product.purchaseLimit) {
+                    await cancelExpiredOrders({ userId: user.id, productId })
+                    countResult = await countExisting()
+                }
+                const existingCount = Number(countResult[0]?.totalQuantity || 0)
                 if (existingCount + quantity > product.purchaseLimit) {
                     return { success: false, error: 'buy.limitExceeded' }
                 }

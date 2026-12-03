@@ -42,11 +42,14 @@ export default async function OrdersPage() {
     let productImages: Record<string, string | null> = {}
     if (productIds.length > 0) {
         try {
-            const rows = await db.select({ id: products.id, image: products.image })
-                .from(products)
-                .where(inArray(products.id, productIds))
-            for (const row of rows) {
-                if (row.image) productImages[row.id] = row.image
+            for (let offset = 0; offset < productIds.length; offset += 80) {
+                const batch = productIds.slice(offset, offset + 80)
+                const rows = await db.select({ id: products.id, image: products.image })
+                    .from(products)
+                    .where(inArray(products.id, batch))
+                for (const row of rows) {
+                    if (row.image) productImages[row.id] = row.image
+                }
             }
         } catch {
             productImages = {}

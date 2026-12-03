@@ -260,9 +260,12 @@ export async function addInventoryCards(request: Request, context: ProductContex
                     CASE WHEN EXISTS (SELECT 1 FROM cards WHERE product_id = products.id
                         AND COALESCE(is_used, 0) = 0 AND (expires_at IS NULL OR expires_at > ?)) THEN ? ELSE 0 END
                     ELSE (SELECT COUNT(*) FROM cards WHERE product_id = products.id AND COALESCE(is_used, 0) = 0
-                        AND (expires_at IS NULL OR expires_at > ?) AND (reserved_at IS NULL OR reserved_at < ?)) END,
+                        AND (expires_at IS NULL OR expires_at > ?) AND (reserved_at IS NULL OR reserved_at < ?)
+                        AND NOT EXISTS (SELECT 1 FROM orders holding WHERE holding.order_id = cards.reserved_order_id AND holding.status = 'paid')) END,
                 locked_count = (SELECT COUNT(*) FROM cards WHERE product_id = products.id AND COALESCE(is_used, 0) = 0
-                    AND (expires_at IS NULL OR expires_at > ?) AND reserved_at IS NOT NULL AND reserved_at >= ?)
+                    AND (expires_at IS NULL OR expires_at > ?)
+                    AND ((reserved_at IS NOT NULL AND reserved_at >= ?)
+                        OR EXISTS (SELECT 1 FROM orders holding WHERE holding.order_id = cards.reserved_order_id AND holding.status = 'paid')))
                 WHERE id = ?`,
             params: [now, INFINITE_STOCK, now, now - RESERVATION_TTL_MS, now, now - RESERVATION_TTL_MS, product.id],
         })

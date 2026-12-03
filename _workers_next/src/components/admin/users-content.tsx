@@ -14,6 +14,7 @@ import { toast } from "sonner"
 import { saveUserPoints, toggleBlock } from "@/actions/admin-users"
 import { Loader2, Search, ArrowLeft, ArrowRight, Edit, Ban, CheckCircle } from "lucide-react"
 import { getDisplayUsername, getExternalProfileUrl } from "@/lib/user-profile-link"
+import { ClientDate } from "@/components/client-date"
 
 interface User {
     userId: string
@@ -178,10 +179,10 @@ export function UsersContent({ data }: UsersContentProps) {
                                     <TableCell className="font-bold">{user.points}</TableCell>
                                     <TableCell>{user.orderCount}</TableCell>
                                     <TableCell className="text-muted-foreground text-xs">
-                                        {user.lastLoginAt ? new Date(user.lastLoginAt).toLocaleDateString() : '-'}
+                                        <ClientDate value={user.lastLoginAt} format="date" placeholder="-" />
                                     </TableCell>
                                     <TableCell className="text-muted-foreground text-xs">
-                                        {user.createdAt ? new Date(user.createdAt).toLocaleDateString() : '-'}
+                                        <ClientDate value={user.createdAt} format="date" placeholder="-" />
                                     </TableCell>
                                     <TableCell className="text-right flex justify-end gap-2">
                                         <Button

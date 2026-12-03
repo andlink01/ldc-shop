@@ -1,6 +1,9 @@
 'use server'
 
 import { auth } from "@/lib/auth"
+import { db } from "@/lib/db"
+import { loginUsers } from "@/lib/db/schema"
+import { eq } from "drizzle-orm"
 import { updateLoginUserEmail, updateLoginUserDesktopNotificationsEnabled } from "@/lib/db/queries"
 
 function isValidEmail(value: string) {
@@ -13,9 +16,24 @@ export async function updateProfileEmail(emailInput: string) {
     if (!userId) {
         return { success: false, error: 'common.error' }
     }
+    if (emailInput !== null && emailInput !== undefined && typeof emailInput !== 'string') {
+        return { success: false, error: 'profile.emailInvalid' }
+    }
+
+    try {
+        const rows = await db.select({ isBlocked: loginUsers.isBlocked })
+            .from(loginUsers)
+            .where(eq(loginUsers.userId, userId))
+            .limit(1)
+        if (rows[0]?.isBlocked) {
+            return { success: false, error: 'buy.userBlocked' }
+        }
+    } catch {
+        // ignore if table/column not available yet
+    }
 
     const email = (emailInput || '').trim()
-    if (email && !isValidEmail(email)) {
+    if (email.length > 254 || (email && !isValidEmail(email))) {
         return { success: false, error: 'profile.emailInvalid' }
     }
 

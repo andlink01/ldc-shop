@@ -90,9 +90,12 @@ export async function submitWishlistItem(title: string, description?: string) {
     }
 
     await ensureWishlistTables()
+    const now = Date.now()
+    const windowCutoff = now - 10 * 60 * 1000
     const result = await dbRun<{ id: number }>(sql`
         INSERT INTO wishlist_items (title, description, user_id, username, created_at)
-        VALUES (${cleanTitle}, ${cleanDesc || null}, ${userId}, ${username}, (unixepoch() * 1000))
+        SELECT ${cleanTitle}, ${cleanDesc || null}, ${userId}, ${username}, ${now}
+        WHERE (SELECT COUNT(*) FROM wishlist_items WHERE user_id = ${userId} AND created_at > ${windowCutoff}) < 5
         RETURNING id
     `)
     const rows = result.results
@@ -101,6 +104,9 @@ export async function submitWishlistItem(title: string, description?: string) {
     // Fallback to meta.last_row_id if RETURNING didn't work (older D1 behavior)
     if (!id && result?.meta?.last_row_id) {
         id = Number(result.meta.last_row_id)
+    }
+    if (!id) {
+        return { success: false, error: "profile.messages.rateLimited" }
     }
 
     revalidatePath("/")

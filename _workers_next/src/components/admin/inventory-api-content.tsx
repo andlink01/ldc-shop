@@ -89,7 +89,13 @@ export function InventoryApiContent(props: Props) {
         <Card><CardHeader><CardTitle>{t('inventory.keys')}</CardTitle></CardHeader><CardContent>
             <Table><TableHeader><TableRow>{['keyName', 'scope', 'permissions', 'keyExpiry', 'lastUsed', 'state', 'action'].map(k => <TableHead key={k} className={k === 'action' ? 'text-right' : undefined}>{t(`inventory.${k}`)}</TableHead>)}</TableRow></TableHeader><TableBody>
                 {props.keysData.map(key => <TableRow key={key.id}><TableCell>{key.name}<div className="font-mono text-xs">{key.prefix}…</div></TableCell>
-                    <TableCell className="max-w-64 whitespace-normal break-words">{key.productIds === '[]' ? t('inventory.allProducts') : (JSON.parse(key.productIds) as string[]).join(', ')}</TableCell>
+                    <TableCell className="max-w-64 whitespace-normal break-words">{(() => {
+                        if (key.productIds === '[]') return t('inventory.allProducts')
+                        try {
+                            const parsed = JSON.parse(key.productIds)
+                            return Array.isArray(parsed) && parsed.length ? parsed.join(', ') : t('inventory.allProducts')
+                        } catch { return key.productIds }
+                    })()}</TableCell>
                     <TableCell>{[key.canRead && t('inventory.read'), key.canWrite && t('inventory.write')].filter(Boolean).join(' / ')}</TableCell>
                     <TableCell>{date(key.expiresAt)}</TableCell><TableCell>{date(key.lastUsedAt)}</TableCell>
                     <TableCell><Badge variant={key.enabled ? 'default' : 'secondary'}>{t(key.enabled ? 'inventory.keyActive' : 'inventory.keyInactive')}</Badge></TableCell>

@@ -4,7 +4,7 @@ import { getErrorMessage } from '@/lib/errors'
 
 import { auth } from "@/lib/auth"
 import { db, dbRun, dbExecRaw } from "@/lib/db"
-import { orders, refundRequests } from "@/lib/db/schema"
+import { orders, refundRequests, loginUsers } from "@/lib/db/schema"
 import { and, desc, eq, sql } from "drizzle-orm"
 import { revalidatePath } from "next/cache"
 import { checkAdmin } from "@/actions/admin"
@@ -45,6 +45,9 @@ export async function requestRefund(orderId: string, reason: string) {
 
   await ensureRefundRequestsTable()
 
+  const buyer = await db.query.loginUsers.findFirst({ where: eq(loginUsers.userId, user.id), columns: { isBlocked: true } })
+  if (buyer?.isBlocked) throw new Error("User is blocked")
+
   const order = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId) })
   if (!order) throw new Error("Order not found")
   if (order.userId !== user.id) throw new Error("Unauthorized")
@@ -64,6 +67,7 @@ export async function requestRefund(orderId: string, reason: string) {
   const inserted = await dbRun<{ id: number }>(sql`INSERT INTO refund_requests (order_id, user_id, username, reason, status, created_at, updated_at)
     SELECT order_id, user_id, ${user.username || null}, ${reason || null}, 'pending', ${now}, ${now} FROM orders
     WHERE order_id = ${orderId} AND user_id = ${user.id} AND status IN ('paid', 'delivered')
+    AND NOT EXISTS (SELECT 1 FROM login_users u WHERE u.user_id = orders.user_id AND COALESCE(u.is_blocked, 0) = 1)
     AND NOT EXISTS (SELECT 1 FROM refund_requests r WHERE r.order_id = orders.order_id
       AND COALESCE(r.status, 'pending') IN ('pending', 'approved')) RETURNING id`)
   if (!inserted.results.length) {

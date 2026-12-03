@@ -35,12 +35,28 @@ export async function fulfillPaidOrder(orderId: string, { reservationOnly = fals
         const now = Date.now(), cutoff = now - RESERVATION_TTL_MS
         const shared = Boolean(product.isShared)
         if (reservationOnly && shared) return { delivered: false, replayed: false, reason: 'reservation_changed' }
+        const orderRank = `COALESCE(paid_at, created_at, 0)`
+        const currentPaidAt = order.paidAt ? order.paidAt.getTime() : (order.createdAt ? order.createdAt.getTime() : 0)
+        const currentCreatedAt = order.createdAt ? order.createdAt.getTime() : 0
+        // An older paid order may reclaim a partial (incomplete) paid reservation held by a newer order,
+        // preventing multi-order deadlock while never touching any complete reservation.
+        const claimableCardSql = sql`(${cards.reservedOrderId} = ${orderId} OR
+            ((${cards.reservedAt} IS NULL OR ${cards.reservedAt} < ${cutoff})
+            AND NOT EXISTS (
+                SELECT 1 FROM orders holding
+                WHERE holding.order_id = ${cards.reservedOrderId} AND holding.status = 'paid'
+                AND (
+                    (COALESCE(holding.paid_at, holding.created_at, 0) < ${currentPaidAt}
+                        OR (COALESCE(holding.paid_at, holding.created_at, 0) = ${currentPaidAt} AND COALESCE(holding.created_at, 0) < ${currentCreatedAt})
+                        OR (COALESCE(holding.paid_at, holding.created_at, 0) = ${currentPaidAt} AND COALESCE(holding.created_at, 0) = ${currentCreatedAt} AND holding.order_id <= ${orderId}))
+                    OR (SELECT COUNT(*) FROM cards held WHERE held.product_id = ${order.productId} AND held.reserved_order_id = holding.order_id
+                        AND COALESCE(held.is_used, 0) = 0 AND (held.expires_at IS NULL OR held.expires_at > ${now})) >= COALESCE(holding.quantity, 1)
+                )
+            )))`
         const selected = await db.select({ id: cards.id, cardKey: cards.cardKey }).from(cards).where(and(
             eq(cards.productId, order.productId), or(eq(cards.isUsed, false), isNull(cards.isUsed)),
             or(isNull(cards.expiresAt), gt(cards.expiresAt, new Date(now))),
-            reservationOnly ? eq(cards.reservedOrderId, orderId) : shared ? undefined : sql`(${cards.reservedOrderId} = ${orderId} OR
-                ((${cards.reservedAt} IS NULL OR ${cards.reservedAt} < ${cutoff})
-                AND NOT EXISTS (SELECT 1 FROM orders holding WHERE holding.order_id = ${cards.reservedOrderId} AND holding.status = 'paid')))`,
+            reservationOnly ? eq(cards.reservedOrderId, orderId) : shared ? undefined : claimableCardSql,
         )).orderBy(
             // Keep the buyer's reservation, then issue the earliest expiring stock first.
             sql`CASE WHEN ${cards.reservedOrderId} = ${orderId} THEN 0 ELSE 1 END`,
@@ -55,22 +71,46 @@ export async function fulfillPaidOrder(orderId: string, { reservationOnly = fals
                 WHERE order_id = ${orderId} AND status = 'paid' AND COALESCE(card_key, '') = ''
                 AND EXISTS (SELECT 1 FROM settings WHERE key = 'cards_api_mode_' || orders.product_id AND value = 'on_demand')
                 AND EXISTS (SELECT 1 FROM settings WHERE key = 'cards_api_enabled_' || orders.product_id AND value = 'true')`)
-            // Keep partial stock reserved for the oldest paid order, without issuing a partial delivery.
+            // Keep partial stock reserved ONLY for the oldest paid unfulfilled order of this product.
             if (!shared && selected.length) {
                 const partialIds = selected.map((card) => card.id).join(',')
                 await dbRun(sql`UPDATE cards SET reserved_order_id = ${orderId}, reserved_at = ${now}
                     WHERE product_id = ${order.productId} AND instr(',' || ${partialIds} || ',', ',' || id || ',') > 0
                     AND COALESCE(is_used, 0) = 0 AND (expires_at IS NULL OR expires_at > ${now})
                     AND (reserved_order_id = ${orderId} OR ((reserved_at IS NULL OR reserved_at < ${cutoff})
-                        AND NOT EXISTS (SELECT 1 FROM orders holding WHERE holding.order_id = cards.reserved_order_id AND holding.status = 'paid')))
-                    AND EXISTS (SELECT 1 FROM orders WHERE order_id = ${orderId} AND status = 'paid' AND COALESCE(card_key, '') = '')`)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM orders holding
+                            WHERE holding.order_id = cards.reserved_order_id AND holding.status = 'paid'
+                            AND (
+                                (COALESCE(holding.paid_at, holding.created_at, 0) < ${currentPaidAt}
+                                    OR (COALESCE(holding.paid_at, holding.created_at, 0) = ${currentPaidAt} AND COALESCE(holding.created_at, 0) < ${currentCreatedAt})
+                                    OR (COALESCE(holding.paid_at, holding.created_at, 0) = ${currentPaidAt} AND COALESCE(holding.created_at, 0) = ${currentCreatedAt} AND holding.order_id <= ${orderId}))
+                                OR (SELECT COUNT(*) FROM cards held WHERE held.product_id = ${order.productId} AND held.reserved_order_id = holding.order_id
+                                    AND COALESCE(held.is_used, 0) = 0 AND (held.expires_at IS NULL OR held.expires_at > ${now})) >= COALESCE(holding.quantity, 1)
+                            )
+                        )))
+                    AND EXISTS (SELECT 1 FROM orders WHERE order_id = ${orderId} AND status = 'paid' AND COALESCE(card_key, '') = '')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM orders earlier
+                        WHERE earlier.product_id = ${order.productId} AND earlier.status = 'paid'
+                        AND COALESCE(earlier.card_key, '') = '' AND earlier.order_id != ${orderId}
+                        AND (
+                            ${sql.raw(orderRank.replace(/paid_at/g, 'earlier.paid_at').replace(/created_at/g, 'earlier.created_at'))} < ${currentPaidAt}
+                            OR (${sql.raw(orderRank.replace(/paid_at/g, 'earlier.paid_at').replace(/created_at/g, 'earlier.created_at'))} = ${currentPaidAt} AND COALESCE(earlier.created_at, 0) < ${currentCreatedAt})
+                            OR (${sql.raw(orderRank.replace(/paid_at/g, 'earlier.paid_at').replace(/created_at/g, 'earlier.created_at'))} = ${currentPaidAt} AND COALESCE(earlier.created_at, 0) = ${currentCreatedAt} AND earlier.order_id < ${orderId})
+                        )
+                    )`)
                 try { await recalcProductAggregates(order.productId) } catch { /* maintenance retries aggregates */ }
                 invalidateInventory(order.productId)
             }
             return { delivered: false, replayed: false, reason: 'insufficient_stock' }
         }
         const ids = selected.map((card) => card.id).join(',')
-        const keys = (shared ? Array(quantity).fill(selected[0].cardKey) : selected.map((card) => card.cardKey)).join('\n')
+        const sharedSingleKey = shared ? selected[0].cardKey : ''
+        // Prevent gigantic repeated shared keys from exceeding D1 row/statement limits.
+        const keys = shared
+            ? ((sharedSingleKey.length + 1) * quantity <= 512 * 1024 ? Array(quantity).fill(sharedSingleKey).join('\n') : sharedSingleKey)
+            : selected.map((card) => card.cardKey).join('\n')
         const token = crypto.randomUUID()
         const deliveryNow = Date.now()
         const expected = shared ? 1 : quantity
@@ -85,10 +125,21 @@ export async function fulfillPaidOrder(orderId: string, { reservationOnly = fals
                     AND COALESCE(is_used, 0) = 0 AND (expires_at IS NULL OR expires_at > ?)
                     AND (? = 0 OR reserved_order_id = ?)
                     AND (? = 1 OR reserved_order_id = ? OR ((reserved_at IS NULL OR reserved_at < ?)
-                        AND NOT EXISTS (SELECT 1 FROM orders holding WHERE holding.order_id = cards.reserved_order_id AND holding.status = 'paid')))) = ?
+                        AND NOT EXISTS (
+                            SELECT 1 FROM orders holding
+                            WHERE holding.order_id = cards.reserved_order_id AND holding.status = 'paid'
+                            AND (
+                                (COALESCE(holding.paid_at, holding.created_at, 0) < ?
+                                    OR (COALESCE(holding.paid_at, holding.created_at, 0) = ? AND COALESCE(holding.created_at, 0) < ?)
+                                    OR (COALESCE(holding.paid_at, holding.created_at, 0) = ? AND COALESCE(holding.created_at, 0) = ? AND holding.order_id <= ?))
+                                OR (SELECT COUNT(*) FROM cards held WHERE held.product_id = ? AND held.reserved_order_id = holding.order_id
+                                    AND COALESCE(held.is_used, 0) = 0 AND (held.expires_at IS NULL OR held.expires_at > ?)) >= COALESCE(holding.quantity, 1)
+                            )
+                        )))) = ?
                 ON CONFLICT(order_id) DO NOTHING`,
             params: [token, ids, keys, Number(shared), now, orderId, order.productId, quantity,
-                order.productId, Number(shared), order.productId, ids, deliveryNow, Number(reservationOnly), orderId, Number(shared), orderId, cutoff, expected],
+                order.productId, Number(shared), order.productId, ids, deliveryNow, Number(reservationOnly), orderId, Number(shared), orderId, cutoff,
+                currentPaidAt, currentPaidAt, currentCreatedAt, currentPaidAt, currentCreatedAt, orderId, order.productId, deliveryNow, expected],
         }, {
             sql: `UPDATE cards SET is_used = 1, used_at = ?, reserved_order_id = NULL, reserved_at = NULL
                 WHERE product_id = ? AND instr(',' || ? || ',', ',' || id || ',') > 0
@@ -99,6 +150,11 @@ export async function fulfillPaidOrder(orderId: string, { reservationOnly = fals
                 WHERE order_id = ? AND status = 'paid'
                 AND EXISTS (SELECT 1 FROM order_deliveries WHERE order_id = ? AND attempt_id = ?)`,
             params: [now, keys, ids, orderId, orderId, token],
+        }, {
+            sql: `UPDATE supplier_requests SET state = 'cancelled', lease_token = NULL, lease_until = NULL
+                WHERE order_id = ? AND state = 'pending' AND (lease_until IS NULL OR lease_until <= ?)
+                AND EXISTS (SELECT 1 FROM order_deliveries WHERE order_id = ? AND attempt_id = ?)`,
+            params: [orderId, deliveryNow, orderId, token],
         }, {
             sql: `INSERT OR IGNORE INTO inventory_events (event_id, kind, order_id, product_id, created_at)
                 SELECT ?, 'delivery', order_id, ?, ? FROM order_deliveries WHERE order_id = ? AND attempt_id = ?`,

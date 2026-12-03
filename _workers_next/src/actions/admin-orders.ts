@@ -143,27 +143,31 @@ export async function deleteOrder(orderId: string) {
 
 export async function deleteOrders(orderIds: string[]) {
   await checkAdmin()
-  const ids = (orderIds || []).map((s) => String(s).trim()).filter(Boolean)
+  const ids = Array.from(new Set((orderIds || []).map((s) => String(s).trim()).filter(Boolean))).slice(0, 50)
   if (!ids.length) return
 
   const touchedProducts: string[] = []
 
-  for (const id of ids) {
-    const order = await db.query.orders.findFirst({ where: eq(orders.orderId, id), columns: { productId: true } })
-    if (order?.productId) touchedProducts.push(order.productId)
-    await deleteOneOrder(id)
-  }
-
-  revalidatePath('/admin/orders')
   try {
-    await recalcProductAggregatesForMany(touchedProducts)
-  } catch {
-    // best effort
-  }
-  try {
-    updateTag('home:products')
-  } catch {
-    // best effort
+    for (const id of ids) {
+      const order = await db.query.orders.findFirst({ where: eq(orders.orderId, id), columns: { productId: true } })
+      await deleteOneOrder(id)
+      if (order?.productId) touchedProducts.push(order.productId)
+    }
+  } finally {
+    if (touchedProducts.length > 0) {
+      revalidatePath('/admin/orders')
+      try {
+        await recalcProductAggregatesForMany(touchedProducts)
+      } catch {
+        // best effort
+      }
+      try {
+        updateTag('home:products')
+      } catch {
+        // best effort
+      }
+    }
   }
 }
 

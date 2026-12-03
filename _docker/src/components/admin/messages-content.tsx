@@ -5,6 +5,8 @@ import type { AdminMessage, UserMessage } from '@/lib/admin-types'
 import { getErrorMessage } from '@/lib/errors'
 
 import { useMemo, useRef, useState } from "react"
+import { usePropState } from "@/lib/client-hooks"
+import { ClientDate } from "@/components/client-date"
 import { useI18n } from "@/lib/i18n/context"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -29,8 +31,8 @@ export function AdminMessagesContent({ history, inbox }: { history: AdminMessage
     const [sending, setSending] = useState(false)
     const [deleting, setDeleting] = useState<number | null>(null)
     const [clearingHistory, setClearingHistory] = useState(false)
-    const [historyItems, setHistoryItems] = useState(history)
-    const [inboxItems, setInboxItems] = useState(inbox)
+    const [historyItems, setHistoryItems] = usePropState(history)
+    const [inboxItems, setInboxItems] = usePropState(inbox)
     const [inboxDeleting, setInboxDeleting] = useState<number | null>(null)
     const [inboxReading, setInboxReading] = useState<number | null>(null)
     const [clearingInbox, setClearingInbox] = useState(false)
@@ -235,7 +237,7 @@ export function AdminMessagesContent({ history, inbox }: { history: AdminMessage
                                             </TableCell>
                                             <TableCell className="text-xs text-muted-foreground">{row.sender || '-'}</TableCell>
                                             <TableCell className="text-xs text-muted-foreground">
-                                                {row.createdAt ? new Date(row.createdAt).toLocaleString() : '-'}
+                                                <ClientDate value={row.createdAt} format="dateTime" placeholder="-" />
                                             </TableCell>
                                             <TableCell className="text-right">
                                                 <Button
@@ -328,7 +330,7 @@ export function AdminMessagesContent({ history, inbox }: { history: AdminMessage
                                                     </div>
                                                 </TableCell>
                                                 <TableCell className="text-xs text-muted-foreground">
-                                                    {row.createdAt ? new Date(row.createdAt).toLocaleString() : '-'}
+                                                    <ClientDate value={row.createdAt} format="dateTime" placeholder="-" />
                                                 </TableCell>
                                                 <TableCell className="text-right">
                                                     <div className="flex justify-end gap-2 flex-wrap">

@@ -7,8 +7,11 @@ import { auth } from "@/lib/auth"
 import { checkAdmin } from "@/actions/admin"
 import { revalidatePath } from "next/cache"
 import { notifyAdminUserMessage } from "@/lib/notifications"
+import { setSetting } from "@/lib/db/queries"
 import { oncePerIsolate } from "@/lib/once"
 import { MAX_USER_MESSAGES_PER_WINDOW, USER_CONTENT_WINDOW_MS } from "@/lib/constants"
+
+const userMessagesClearKey = (userId: string) => `user_messages_cleared_at:${userId}`
 
 const ensureUserMessagesTable = oncePerIsolate(() => createUserMessagesTable())
 
@@ -113,8 +116,21 @@ export async function clearMyMessages() {
     const userId = session?.user?.id
     if (!userId) return { success: false, error: "Unauthorized" }
 
-    await ensureUserMessagesTable()
-    await db.delete(userMessages).where(eq(userMessages.userId, userId))
+    try {
+        const rows = await db.select({ isBlocked: loginUsers.isBlocked })
+            .from(loginUsers)
+            .where(eq(loginUsers.userId, userId))
+            .limit(1)
+        if (rows[0]?.isBlocked) {
+            return { success: false, error: "profile.messages.blocked" }
+        }
+    } catch {
+        // ignore if table/column not available yet
+    }
+
+    // Hide sent messages on the user's side without deleting rows so admin inbox and rate limits stay intact.
+    await setSetting(userMessagesClearKey(userId), String(Date.now()))
+    revalidatePath("/profile")
     return { success: true }
 }
 

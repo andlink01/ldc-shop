@@ -56,6 +56,7 @@ export function OrderContent({ order, canViewKey, isOwner, refundRequest }: Orde
             await requestRefund(order.orderId, reason)
             toast.success(t('refund.requested'))
             setConfirmOpen(false)
+            router.refresh()
         } catch (e) {
             toast.error(getErrorMessage(e))
         } finally {
@@ -95,16 +96,35 @@ export function OrderContent({ order, canViewKey, isOwner, refundRequest }: Orde
         if (order.status !== 'pending' && order.status !== 'paid') return
 
         let mounted = true
+        let checking = false
+        let stopped = false
+        let intervalId: ReturnType<typeof setInterval> | null = null
+
+        const stopPolling = () => {
+            stopped = true
+            if (intervalId) {
+                clearInterval(intervalId)
+                intervalId = null
+            }
+        }
 
         const check = async () => {
+            if (checking || stopped || !mounted) return
+            checking = true
             try {
                 const result = await checkOrderStatus(order.orderId)
-                if (result.success && (result.status === 'delivered' || (order.status === 'pending' && result.status === 'paid')) && mounted) {
-                    toast.success(t('order.paymentSuccess'))
+                if (!mounted || stopped) return
+                if (result.status && result.status !== order.status) {
+                    stopPolling()
+                    if (result.success && (result.status === 'delivered' || (order.status === 'pending' && result.status === 'paid'))) {
+                        toast.success(t('order.paymentSuccess'))
+                    }
                     router.refresh()
                 }
             } catch (e) {
                 console.error("Auto check failed", e)
+            } finally {
+                checking = false
             }
         }
 
@@ -113,9 +133,9 @@ export function OrderContent({ order, canViewKey, isOwner, refundRequest }: Orde
 
         // Poll every 3s for 1 minute (20 times)
         let attempts = 0
-        const intervalId = setInterval(() => {
-            if (attempts > 20) {
-                clearInterval(intervalId)
+        intervalId = setInterval(() => {
+            if (attempts > 20 || stopped) {
+                stopPolling()
                 return
             }
             attempts++
@@ -124,7 +144,7 @@ export function OrderContent({ order, canViewKey, isOwner, refundRequest }: Orde
 
         return () => {
             mounted = false
-            clearInterval(intervalId)
+            stopPolling()
         }
     }, [order.status, order.orderId, router, t])
 

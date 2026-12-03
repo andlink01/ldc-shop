@@ -84,15 +84,19 @@ export function AdminProductsContent({ products, lowStockThreshold }: AdminProdu
         const targetIdx = direction === 'up' ? idx - 1 : idx + 1
         if (targetIdx < 0 || targetIdx >= products.length) return
 
-        const current = products[idx]
-        const target = products[targetIdx]
+        const reordered = [...products]
+        const [moved] = reordered.splice(idx, 1)
+        reordered.splice(targetIdx, 0, moved)
 
         busyRef.current = true
         setBusy(true)
         try {
-            // Use index as sortOrder to ensure unique values
-            await reorderProduct(current.id, targetIdx)
-            await reorderProduct(target.id, idx)
+            // Assign sequential sort orders so items sharing default sortOrder=0 do not jump past neighbors.
+            for (let i = 0; i < reordered.length; i++) {
+                if ((reordered[i].sortOrder ?? 0) !== i || i === idx || i === targetIdx) {
+                    await reorderProduct(reordered[i].id, i)
+                }
+            }
             toast.success(t('common.success'))
             router.refresh()
         } catch (e) {

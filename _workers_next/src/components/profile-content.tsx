@@ -19,6 +19,9 @@ import { clearMyNotifications, getMyNotifications, markAllNotificationsRead, mar
 import { sendUserMessage, clearMyMessages } from "@/actions/user-messages";
 import { cn } from "@/lib/utils";
 import { safeInternalPath } from "@/lib/safe-url";
+import { ClientDate } from "@/components/client-date";
+
+const notificationKey = (n: { id: number; type: string }) => `${n.type === 'broadcast' ? 'broadcast' : 'direct'}:${n.id}`
 
 type NotificationData = { params?: Record<string, string | number>; href?: string; title?: string; body?: string }
 const parseNotificationData = (data: string | null): NotificationData => {
@@ -72,9 +75,9 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
     const [pointsValue, setPointsValue] = useState(points)
     const [notifications, setNotifications] = useState(initialNotifications)
     const [markingAll, setMarkingAll] = useState(false)
-    const [markingId, setMarkingId] = useState<number | null>(null)
+    const [markingKey, setMarkingKey] = useState<string | null>(null)
     const [clearing, setClearing] = useState(false)
-    const [expandedIds, setExpandedIds] = useState<number[]>([])
+    const [expandedKeys, setExpandedKeys] = useState<string[]>([])
     const [msgTitle, setMsgTitle] = useState("")
     const [msgBody, setMsgBody] = useState("")
     const [msgSending, setMsgSending] = useState(false)
@@ -86,7 +89,7 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
     const [expandedSentIds, setExpandedSentIds] = useState<number[]>([])
     const [clearingSent, setClearingSent] = useState(false)
     const [msgTab, setMsgTab] = useState<'inbox' | 'sent'>('inbox')
-    const notifiedIdsRef = useRef<Set<number>>(new Set())
+    const notifiedKeysRef = useRef<Set<string>>(new Set())
 
     const unreadCount = notifications.filter((n) => !n.isRead).length
 
@@ -97,20 +100,21 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
         }
     }
 
-    const handleMarkRead = async (id: number) => {
-        if (markingId === id) return
-        setMarkingId(id)
-        setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)))
+    const handleMarkRead = async (target: { id: number; type: string }) => {
+        const key = notificationKey(target)
+        if (markingKey === key) return
+        setMarkingKey(key)
+        setNotifications((prev) => prev.map((n) => (notificationKey(n) === key ? { ...n, isRead: true } : n)))
         try {
-            const res = await markNotificationRead(id)
+            const res = await markNotificationRead(target.id, target.type)
             if (!res?.success) {
-                setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: false } : n)))
+                setNotifications((prev) => prev.map((n) => (notificationKey(n) === key ? { ...n, isRead: false } : n)))
             }
             emitNotificationUpdate()
         } catch {
-            setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: false } : n)))
+            setNotifications((prev) => prev.map((n) => (notificationKey(n) === key ? { ...n, isRead: false } : n)))
         } finally {
-            setMarkingId(null)
+            setMarkingKey(null)
         }
     }
 
@@ -134,7 +138,7 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
         if (Notification.permission !== "granted") return
 
         const unread = notifications.filter((n) => !n.isRead)
-        const fresh = unread.filter((n) => !notifiedIdsRef.current.has(n.id))
+        const fresh = unread.filter((n) => !notifiedKeysRef.current.has(notificationKey(n)))
         if (!fresh.length) return
 
         fresh.slice(0, 3).forEach((n) => {
@@ -143,7 +147,7 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
             const title = t(n.titleKey, params)
             const body = t(n.contentKey, params)
             new Notification(title, { body })
-            notifiedIdsRef.current.add(n.id)
+            notifiedKeysRef.current.add(notificationKey(n))
         })
     }, [desktopEnabled, notifications, t])
 
@@ -179,7 +183,7 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
                 setDesktopEnabled(next)
                 toast.success(next ? t('profile.desktopNotifications.enabledToast') : t('profile.desktopNotifications.disabledToast'))
                 if (next) {
-                    notifiedIdsRef.current = new Set(notifications.map((n) => n.id))
+                    notifiedKeysRef.current = new Set(notifications.map((n) => notificationKey(n)))
                 }
                 if (next && typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
                     new Notification(t('profile.desktopNotifications.testTitle'), {
@@ -457,6 +461,7 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
                         ) : (
                             <div className="space-y-2">
                                 {notifications.map((n) => {
+                                    const key = notificationKey(n)
                                     const meta = parseNotificationData(n.data)
                                     const params = meta.params || {}
                                     const title = typeof meta.title === "string" && meta.title.trim()
@@ -465,8 +470,7 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
                                     const content = typeof meta.body === "string" && meta.body.trim()
                                         ? meta.body
                                         : t(n.contentKey, params)
-                                    const time = n.createdAt ? new Date(n.createdAt).toLocaleString() : '-'
-                                    const isExpanded = expandedIds.includes(n.id)
+                                    const isExpanded = expandedKeys.includes(key)
                                     const contentClass = cn(
                                         "text-sm text-muted-foreground mt-1 break-words whitespace-pre-wrap",
                                         !isExpanded ? "line-clamp-2" : ""
@@ -484,7 +488,9 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
                                                         )}
                                                     </div>
                                                     <p className={contentClass}>{content}</p>
-                                                    <p className="text-xs text-muted-foreground mt-1.5">{time}</p>
+                                                    <p className="text-xs text-muted-foreground mt-1.5">
+                                                        <ClientDate value={n.createdAt ? new Date(n.createdAt) : null} format="dateTime" placeholder="-" />
+                                                    </p>
                                                 </div>
                                                 {meta.href && (
                                                     <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0 mt-1" />
@@ -495,23 +501,23 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
 
                                     return meta.href ? (
                                         <Link
-                                            key={n.id}
+                                            key={key}
                                             href={meta.href}
                                             className="block"
                                             onClick={() => {
-                                                if (!n.isRead) void handleMarkRead(n.id)
+                                                if (!n.isRead) void handleMarkRead(n)
                                             }}
                                         >
                                             {body}
                                         </Link>
                                     ) : (
                                         <div
-                                            key={n.id}
+                                            key={key}
                                             className="cursor-pointer"
                                             onClick={() => {
-                                                if (!n.isRead) void handleMarkRead(n.id)
-                                                setExpandedIds((prev) =>
-                                                    prev.includes(n.id) ? prev.filter((x) => x !== n.id) : [...prev, n.id]
+                                                if (!n.isRead) void handleMarkRead(n)
+                                                setExpandedKeys((prev) =>
+                                                    prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]
                                                 )
                                             }}
                                         >
@@ -552,7 +558,7 @@ export function ProfileContent({ user, points, checkinEnabled, orderStats, notif
                                                 {m.body}
                                             </p>
                                             <p className="text-xs text-muted-foreground mt-1.5">
-                                                {m.createdAt ? new Date(m.createdAt).toLocaleString() : '-'}
+                                                <ClientDate value={m.createdAt ? new Date(m.createdAt) : null} format="dateTime" placeholder="-" />
                                             </p>
                                         </div>
                                     )

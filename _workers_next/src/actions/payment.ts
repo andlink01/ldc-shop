@@ -8,7 +8,7 @@ import { eq } from 'drizzle-orm'
 import { generateOrderId, generateSign } from "@/lib/crypto"
 import { cookies } from "next/headers"
 import { PAYMENT_PRODUCT_ID, PAYMENT_PRODUCT_NAME } from "@/lib/payment"
-import { withOrderColumnFallback } from "@/lib/db/queries"
+import { withOrderColumnFallback, cancelExpiredOrders } from "@/lib/db/queries"
 import { getAdminUsernames } from "@/lib/admin-auth"
 import { merchantConfigured, moneyCents, NEW_ORDER_ALLOWED_SQL, newOrderAllowedParams } from '@/lib/order-policy'
 
@@ -39,7 +39,7 @@ export async function createPaymentOrder(amountInput: number | string, payeeInpu
     const orderId = generateOrderId()
     const amount = (cents / 100).toFixed(2)
 
-    await withOrderColumnFallback(async () => {
+    const tryInsertPaymentOrder = () => withOrderColumnFallback(async () => {
         const now = Date.now()
         await dbBatchRaw([{
             sql: `INSERT INTO orders (order_id, product_id, product_name, amount, email, user_id, username, payee, status, current_payment_id, created_at)
@@ -48,7 +48,13 @@ export async function createPaymentOrder(amountInput: number | string, payeeInpu
                 payee, orderId, now, ...newOrderAllowedParams(userId, now)],
         }])
     })
-    const created = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId), columns: { orderId: true } })
+    await tryInsertPaymentOrder()
+    let created = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId), columns: { orderId: true } })
+    if (!created) {
+        await cancelExpiredOrders({ userId })
+        await tryInsertPaymentOrder()
+        created = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId), columns: { orderId: true } })
+    }
     if (!created) return { success: false, error: 'buy.tooManyPending' }
 
     const cookieStore = await cookies()

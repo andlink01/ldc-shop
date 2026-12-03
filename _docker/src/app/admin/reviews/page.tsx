@@ -25,8 +25,17 @@ async function ReviewsContent() {
     .limit(100)
 
   const reviewIds = rows.map((r) => r.id).filter(Boolean)
-  const replyRows = reviewIds.length
-    ? await db
+  const replyRows: Array<{
+    id: number
+    reviewId: number
+    userId: string
+    username: string
+    comment: string
+    createdAt: Date | null
+  }> = []
+  for (let offset = 0; offset < reviewIds.length; offset += 80) {
+    const batch = reviewIds.slice(offset, offset + 80)
+    const batchRows = await db
       .select({
         id: reviewReplies.id,
         reviewId: reviewReplies.reviewId,
@@ -36,9 +45,10 @@ async function ReviewsContent() {
         createdAt: reviewReplies.createdAt,
       })
       .from(reviewReplies)
-      .where(inArray(reviewReplies.reviewId, reviewIds))
+      .where(inArray(reviewReplies.reviewId, batch))
       .orderBy(desc(reviewReplies.createdAt))
-    : []
+    replyRows.push(...batchRows)
+  }
 
   const replyMap = new Map<number, Array<{
     id: number

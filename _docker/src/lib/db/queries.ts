@@ -66,6 +66,7 @@ async function ensureIndexes() {
     // ... existing index logic unchanged ...
     const indexStatements = [
         `CREATE INDEX IF NOT EXISTS products_active_sort_idx ON products(is_active, sort_order, created_at)`,
+        `CREATE INDEX IF NOT EXISTS products_variant_group_idx ON products(variant_group_id)`,
         `CREATE INDEX IF NOT EXISTS products_stock_count_idx ON products(stock_count)`,
         `CREATE INDEX IF NOT EXISTS products_sold_count_idx ON products(sold_count)`,
         `CREATE INDEX IF NOT EXISTS cards_product_used_reserved_idx ON cards(product_id, is_used, reserved_at)`,
@@ -76,8 +77,10 @@ async function ensureIndexes() {
         `CREATE INDEX IF NOT EXISTS orders_user_status_created_at_idx ON orders(user_id, status, created_at)`,
         `CREATE INDEX IF NOT EXISTS orders_product_status_idx ON orders(product_id, status)`,
         `CREATE INDEX IF NOT EXISTS reviews_product_created_at_idx ON reviews(product_id, created_at)`,
+        `CREATE INDEX IF NOT EXISTS reviews_order_id_idx ON reviews(order_id)`,
         `CREATE INDEX IF NOT EXISTS review_replies_review_created_idx ON review_replies(review_id, created_at)`,
         `CREATE INDEX IF NOT EXISTS refund_requests_order_id_idx ON refund_requests(order_id)`,
+        `CREATE INDEX IF NOT EXISTS login_users_last_login_at_idx ON login_users(last_login_at)`,
         `CREATE INDEX IF NOT EXISTS user_notifications_user_created_idx ON user_notifications(user_id, created_at)`,
         `CREATE INDEX IF NOT EXISTS user_notifications_user_read_idx ON user_notifications(user_id, is_read, created_at)`,
         `CREATE INDEX IF NOT EXISTS admin_messages_created_idx ON admin_messages(created_at)`,
@@ -110,7 +113,7 @@ async function ensureIndexes() {
             await dbRun(sql.raw(statement));
         } catch (e) {
             const errorString = getErrorText(e).toLowerCase();
-            if (errorString.includes('no such table') || errorString.includes('does not exist')) {
+            if (errorString.includes('no such table') || errorString.includes('no such column') || errorString.includes('does not exist')) {
                 continue;
             }
             if (errorString.includes('already exists') || errorString.includes('constraint failed')) {
@@ -172,9 +175,11 @@ export async function ensureDatabaseInitialized() {
             }
             if (parsedVersion >= 20 && parsedVersion < CURRENT_SCHEMA_VERSION) {
                 await ensureProductsColumns();
+                await ensureRefundRequestsTable();
                 await ensureInventoryImportsTable();
                 await ensureCardsColumns();
                 await ensureInventoryFeatureTables();
+                await ensureIndexes();
                 await setSetting('schema_version', String(CURRENT_SCHEMA_VERSION));
                 dbInitialized = true;
                 return;
@@ -194,6 +199,7 @@ export async function ensureDatabaseInitialized() {
         await ensureLoginUsersTable();
         await ensureLoginUsersColumns(); // Add this call
         loginUsersSchemaReady = true;
+        await ensureRefundRequestsTable();
         await ensureUserNotificationsTable();
         await ensureAdminMessagesTable();
         await ensureUserMessagesTable();
@@ -1007,7 +1013,7 @@ function groupProductsAsVariants<T extends {
         if (soA !== soB) return soA - soB;
         const ca = a.createdAt ? new Date(a.createdAt).getTime() : 0;
         const cb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-        return ca - cb;
+        return cb - ca;
     });
     return result;
 }
@@ -1521,7 +1527,7 @@ export async function searchActiveProducts(params: {
             orderByParts.push(desc(sql`CAST(${products.price} AS REAL)`))
             break
         case 'stockDesc':
-            orderByParts.push(desc(sql<number>`COALESCE(${products.stockCount}, 0) + COALESCE(${products.lockedCount}, 0)`))
+            orderByParts.push(desc(sql<number>`CASE WHEN ${onDemandProductCondition()} THEN ${INFINITE_STOCK} ELSE COALESCE(${products.stockCount}, 0) + COALESCE(${products.lockedCount}, 0) END`))
             break
         case 'soldDesc':
             orderByParts.push(desc(sql<number>`COALESCE(${products.soldCount}, 0)`))
@@ -1655,23 +1661,27 @@ export async function getProductRating(productId: string): Promise<{ average: nu
 
 export async function getProductRatings(productIds: string[]): Promise<Map<string, { average: number; count: number }>> {
     const map = new Map<string, { average: number; count: number }>();
-    if (!productIds.length) return map;
+    const unique = Array.from(new Set(productIds.filter(Boolean)));
+    if (!unique.length) return map;
 
     try {
-        const rows = await db.select({
-            productId: reviews.productId,
-            avg: sql<number>`COALESCE(AVG(${reviews.rating}), 0)`,
-            count: sql<number>`COUNT(*)`
-        })
-            .from(reviews)
-            .where(inArray(reviews.productId, productIds))
-            .groupBy(reviews.productId);
+        for (let offset = 0; offset < unique.length; offset += 80) {
+            const batch = unique.slice(offset, offset + 80);
+            const rows = await db.select({
+                productId: reviews.productId,
+                avg: sql<number>`COALESCE(AVG(${reviews.rating}), 0)`,
+                count: sql<number>`COUNT(*)`
+            })
+                .from(reviews)
+                .where(inArray(reviews.productId, batch))
+                .groupBy(reviews.productId);
 
-        for (const row of rows) {
-            map.set(row.productId, {
-                average: row.avg ?? 0,
-                count: row.count ?? 0
-            });
+            for (const row of rows) {
+                map.set(row.productId, {
+                    average: row.avg ?? 0,
+                    count: row.count ?? 0
+                });
+            }
         }
     } catch (error) {
         if (!isMissingTable(error)) throw error;
@@ -1780,9 +1790,9 @@ export function normalizeTimestampMs(column: SQLWrapper) {
 async function migrateTimestampColumnsToMs() {
     const tableColumns = [
         { table: 'products', columns: ['created_at'] },
-        { table: 'cards', columns: ['reserved_at', 'used_at', 'created_at'] },
+        { table: 'cards', columns: ['reserved_at', 'expires_at', 'used_at', 'created_at'] },
         { table: 'orders', columns: ['paid_at', 'delivered_at', 'created_at'] },
-        { table: 'login_users', columns: ['created_at', 'last_login_at'] },
+        { table: 'login_users', columns: ['created_at', 'last_login_at', 'last_checkin_at'] },
         { table: 'daily_checkins_v2', columns: ['created_at'] },
         { table: 'settings', columns: ['updated_at'] },
         { table: 'reviews', columns: ['created_at'] },
@@ -1861,6 +1871,24 @@ async function ensureAdminMessagesTable() {
             body TEXT NOT NULL,
             sender TEXT,
             created_at INTEGER DEFAULT (unixepoch() * 1000)
+        )
+    `);
+}
+
+async function ensureRefundRequestsTable() {
+    await dbRun(sql`
+        CREATE TABLE IF NOT EXISTS refund_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id TEXT NOT NULL,
+            user_id TEXT,
+            username TEXT,
+            reason TEXT,
+            status TEXT DEFAULT 'pending',
+            admin_username TEXT,
+            admin_note TEXT,
+            created_at INTEGER DEFAULT (unixepoch() * 1000),
+            updated_at INTEGER DEFAULT (unixepoch() * 1000),
+            processed_at INTEGER
         )
     `);
 }
@@ -2469,29 +2497,30 @@ export async function cleanupExpiredCardsIfNeeded(throttleMs: number = 10 * 60 *
         return false;
     }
 
-    if (productId) {
-        try {
-            const hasExpired = await db.select({ id: cards.id })
-                .from(cards)
-                .where(and(
-                    eq(cards.productId, productId),
-                    sql`${cards.expiresAt} IS NOT NULL AND ${cards.expiresAt} < ${now}`
-                ))
-                .limit(1);
-            if (hasExpired.length > 0) {
-                throttleMs = 0;
-            }
-        } catch (error) {
-            if (!isMissingTableOrColumn(error)) throw error;
-        }
-    }
-
     let lastRun = 0;
     try {
         const last = await getSetting('cards_expiry_cleanup_at');
         lastRun = Number(last || 0);
     } catch {
         // best effort
+    }
+
+    if (productId && now - lastRun < throttleMs) {
+        try {
+            const hasNewlyExpired = await db.select({ id: cards.id })
+                .from(cards)
+                .where(and(
+                    eq(cards.productId, productId),
+                    or(eq(cards.isUsed, false), isNull(cards.isUsed)),
+                    sql`${cards.expiresAt} IS NOT NULL AND ${cards.expiresAt} < ${now} AND (${cards.expiresAt} >= ${lastRun} OR ${cards.reservedOrderId} IS NOT NULL)`
+                ))
+                .limit(1);
+            if (hasNewlyExpired.length > 0) {
+                throttleMs = 0;
+            }
+        } catch (error) {
+            if (!isMissingTableOrColumn(error)) throw error;
+        }
     }
 
     if (now - lastRun < throttleMs) return false;

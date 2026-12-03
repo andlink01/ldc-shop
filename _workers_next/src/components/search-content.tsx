@@ -1,6 +1,7 @@
 'use client'
 
 import Link from "next/link";
+import NextImage from "next/image";
 import { usePropState } from '@/lib/client-hooks';
 import { useMemo } from "react";
 import { useRouter } from "next/navigation";
@@ -9,6 +10,7 @@ import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ProductImagePlaceholder } from "@/components/product-image-placeholder";
 import ReactMarkdown from "react-markdown";
 import { cn } from "@/lib/utils";
 import { INFINITE_STOCK } from "@/lib/constants";
@@ -132,9 +134,20 @@ export function SearchContent(props: {
         <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
           {props.products.map((product) => (
             <Card key={product.id} className="group overflow-hidden hover:border-primary/30 transition-all duration-300 tech-card flex flex-col">
-              <div className="relative overflow-hidden">
+              <div className="relative aspect-[16/10] w-full overflow-hidden bg-muted/30">
+                {product.image ? (
+                  <NextImage
+                    unoptimized
+                    fill
+                    src={product.image}
+                    alt={product.name}
+                    className="object-cover transition-transform duration-300 group-hover:scale-105"
+                  />
+                ) : (
+                  <ProductImagePlaceholder productId={product.id} productName={product.name} size="md" />
+                )}
                 {product.isHot && (
-                  <Badge className="absolute top-3 left-3 bg-primary/15 text-primary border border-primary/30">
+                  <Badge className="absolute top-3 left-3 bg-primary/15 text-primary border border-primary/30 backdrop-blur-sm">
                     {t('buy.hot')}
                   </Badge>
                 )}

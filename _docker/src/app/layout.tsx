@@ -104,7 +104,7 @@ async function RootLayoutContent({
     currencyUnit = null;
     initialLocale = "en";
   }
-  const themeHue = THEME_HUES[themeColor || "purple"] || 270;
+  const themeHue = THEME_HUES[themeColor || "purple"] ?? 270;
   const themeChroma = THEME_CHROMA[themeColor || "purple"] ?? 1;
   const themePrimaryL = THEME_PRIMARY_L[themeColor || "purple"] ?? 0.45;
   const themePrimaryDarkL = THEME_PRIMARY_DARK_L[themeColor || "purple"] ?? 0.7;

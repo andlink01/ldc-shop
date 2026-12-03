@@ -4,7 +4,7 @@ import { auth } from "@/lib/auth"
 import { clearUserNotifications, getSetting, getUserNotifications, getUserUnreadNotificationCount, markAllUserNotificationsRead, markUserNotificationRead, setSetting } from "@/lib/db/queries"
 import { broadcastMessages, broadcastReads } from "@/lib/db/schema"
 import { db, dbRun } from "@/lib/db"
-import { and, desc, eq, gte, sql } from "drizzle-orm"
+import { and, desc, eq, gte, inArray, sql } from "drizzle-orm"
 import { oncePerIsolate } from "@/lib/once"
 
 const BROADCAST_LIMIT = 10
@@ -132,7 +132,7 @@ export async function getMyNotifications() {
             const readRows = await db
                 .select({ id: broadcastReads.messageId })
                 .from(broadcastReads)
-                .where(and(eq(broadcastReads.userId, userId), sql`${broadcastReads.messageId} IN (${sql.join(ids)})`))
+                .where(and(eq(broadcastReads.userId, userId), inArray(broadcastReads.messageId, ids)))
             const readSet = new Set(readRows.map((r) => Number(r.id)))
             broadcastItems = broadcasts.map((b) => {
                 const bid = Number(b.id)
@@ -186,7 +186,7 @@ export async function getMyUnreadCount() {
         } else {
             const readRow = await db.select({ count: sql<number>`count(DISTINCT ${broadcastReads.messageId})` })
                 .from(broadcastReads)
-                .where(and(eq(broadcastReads.userId, userId), sql`${broadcastReads.messageId} IN (${sql.join(ids)})`))
+                .where(and(eq(broadcastReads.userId, userId), inArray(broadcastReads.messageId, ids)))
             const read = Number(readRow[0]?.count || 0)
             broadcastUnread = Math.max(0, ids.length - read)
         }
@@ -196,33 +196,40 @@ export async function getMyUnreadCount() {
     return { success: true, count: directCount + broadcastUnread }
 }
 
-export async function markNotificationRead(id: number) {
+export async function markNotificationRead(id: number, type?: string) {
     const session = await auth()
     const userId = session?.user?.id
     if (!userId) {
         return { success: false, error: "Unauthorized" }
     }
 
-    await markUserNotificationRead(userId, id)
-    try {
-        await ensureBroadcastTables()
-        const messageId = Number(id)
-        if (Number.isFinite(messageId)) {
-            const exists = await db
-                .select({ id: broadcastMessages.id })
-                .from(broadcastMessages)
-                .where(eq(broadcastMessages.id, messageId))
-                .limit(1)
-            if (exists.length > 0) {
-                const now = Date.now()
-                await dbRun(sql`
-                    INSERT OR IGNORE INTO broadcast_reads (message_id, user_id, created_at)
-                    VALUES (${messageId}, ${userId}, ${now})
-                `)
+    const markDirect = type !== "broadcast"
+    const markBroadcast = type === undefined || type === "broadcast"
+
+    if (markDirect) {
+        await markUserNotificationRead(userId, id)
+    }
+    if (markBroadcast) {
+        try {
+            await ensureBroadcastTables()
+            const messageId = Number(id)
+            if (Number.isFinite(messageId)) {
+                const exists = await db
+                    .select({ id: broadcastMessages.id })
+                    .from(broadcastMessages)
+                    .where(eq(broadcastMessages.id, messageId))
+                    .limit(1)
+                if (exists.length > 0) {
+                    const now = Date.now()
+                    await dbRun(sql`
+                        INSERT OR IGNORE INTO broadcast_reads (message_id, user_id, created_at)
+                        VALUES (${messageId}, ${userId}, ${now})
+                    `)
+                }
             }
+        } catch {
+            // ignore
         }
-    } catch {
-        // ignore
     }
     return { success: true }
 }

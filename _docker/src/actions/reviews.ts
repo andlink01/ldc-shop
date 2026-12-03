@@ -1,10 +1,10 @@
 'use server'
 
 import { auth } from '@/lib/auth'
-import { createReview, createReviewReply } from '@/lib/db/queries'
+import { createReview } from '@/lib/db/queries'
 import { db, dbRun } from '@/lib/db'
-import { loginUsers, orders, reviews, reviewReplies } from '@/lib/db/schema'
-import { and, eq, gt, sql } from 'drizzle-orm'
+import { loginUsers, orders, products, reviews } from '@/lib/db/schema'
+import { eq, sql } from 'drizzle-orm'
 import { revalidatePath, updateTag } from 'next/cache'
 import { oncePerIsolate } from '@/lib/once'
 import { MAX_REVIEW_COMMENT_LENGTH, MAX_REVIEW_REPLIES_PER_WINDOW, USER_CONTENT_WINDOW_MS } from '@/lib/constants'
@@ -150,30 +150,37 @@ export async function submitReviewReply(
             return { success: false, error: 'review.replyInvalidReview' }
         }
         await ensureReviewRepliesTable()
-        const recent = await db.select({ count: sql<number>`count(*)` }).from(reviewReplies)
-            .where(and(eq(reviewReplies.userId, session.user.id), gt(reviewReplies.createdAt, new Date(Date.now() - USER_CONTENT_WINDOW_MS))))
-        if (Number(recent[0]?.count || 0) >= MAX_REVIEW_REPLIES_PER_WINDOW) {
-            return { success: false, error: 'review.replyRateLimited' }
+
+        const [review, product] = await Promise.all([
+            db.query.reviews.findFirst({
+                where: eq(reviews.id, reviewId),
+                columns: { id: true, productId: true },
+            }),
+            db.query.products.findFirst({
+                where: eq(products.id, productId),
+                columns: { isActive: true, visibilityLevel: true },
+            }),
+        ])
+
+        if (!review || review.productId !== productId || !product || product.isActive === false) {
+            return { success: false, error: 'review.replyInvalidReview' }
         }
-
-        const review = await db.query.reviews.findFirst({
-            where: eq(reviews.id, reviewId),
-            columns: {
-                id: true,
-                productId: true,
-            }
-        })
-
-        if (!review || review.productId !== productId) {
+        const trustLevel = Math.max(0, Number.isFinite(Number(session.user.trustLevel)) ? Number(session.user.trustLevel) : 0)
+        if (Number(product.visibilityLevel ?? -1) > trustLevel) {
             return { success: false, error: 'review.replyInvalidReview' }
         }
 
-        await createReviewReply({
-            reviewId,
-            userId: session.user.id,
-            username: session.user.username || session.user.name || 'Anonymous',
-            comment: normalizedComment,
-        })
+        const now = Date.now()
+        const cutoff = now - USER_CONTENT_WINDOW_MS
+        const inserted = await dbRun<{ id: number }>(sql`
+            INSERT INTO review_replies (review_id, user_id, username, comment, created_at)
+            SELECT ${reviewId}, ${session.user.id}, ${session.user.username || session.user.name || 'Anonymous'}, ${normalizedComment}, ${now}
+            WHERE (SELECT COUNT(*) FROM review_replies WHERE user_id = ${session.user.id} AND created_at > ${cutoff}) < ${MAX_REVIEW_REPLIES_PER_WINDOW}
+            RETURNING id
+        `)
+        if (!inserted.results.length) {
+            return { success: false, error: 'review.replyRateLimited' }
+        }
 
         revalidatePath(`/buy/${productId}`)
         revalidatePath(`/`)

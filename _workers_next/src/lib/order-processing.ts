@@ -45,7 +45,7 @@ export async function processOrderFulfillment(orderId: string, paidAmount: numbe
                 OR (
                     status = 'cancelled'
                     AND (
-                        NOT EXISTS (SELECT 1 FROM inventory_events WHERE event_id = ?)
+                        (COALESCE(points_used, 0) <= 0 AND NOT EXISTS (SELECT 1 FROM inventory_events WHERE event_id = ?))
                         OR EXISTS (SELECT 1 FROM inventory_events WHERE event_id = ? AND lease_token = ?)
                     )
                 )
@@ -56,6 +56,12 @@ export async function processOrderFulfillment(orderId: string, paidAmount: numbe
             WHERE event_id = ? AND lease_token = ?
             AND EXISTS (SELECT 1 FROM orders WHERE order_id = ? AND status IN ('paid', 'delivered'))`,
         params: [returnedEventId, claimToken, orderId],
+    }, {
+        // Clear any earlier payment_conflict for this exact tradeNo if the order has now succeeded (e.g. points replenished).
+        sql: `DELETE FROM inventory_events
+            WHERE event_id = ? AND kind = 'payment_conflict'
+            AND EXISTS (SELECT 1 FROM orders WHERE order_id = ? AND status IN ('paid', 'delivered') AND trade_no = ?)`,
+        params: [conflictEventId, orderId, tradeNo],
     }, {
         // A manual paid/delivered order can receive its first signed gateway transaction later.
         sql: `UPDATE orders SET trade_no = ?, current_payment_id = COALESCE(?, current_payment_id)

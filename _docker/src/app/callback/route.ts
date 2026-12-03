@@ -5,13 +5,18 @@ import { orderPagePath } from "@/lib/order-path"
 
 function normalizeOrderId(input: string | null): string | null {
   if (!input) return null
-  const trimmed = input.trim()
+  let trimmed = input.trim()
   if (!trimmed) return null
   // Handle "123?out_trade_no=123" style junk
   if (trimmed.includes("?")) {
-    return trimmed.split("?")[0] || null
+    trimmed = trimmed.split("?")[0] || ""
   }
-  return trimmed
+  if (!trimmed) return null
+  const retryIdx = trimmed.indexOf("_retry")
+  if (retryIdx > 0 && /^\d+$/.test(trimmed.slice(retryIdx + 6))) {
+    trimmed = trimmed.slice(0, retryIdx)
+  }
+  return trimmed || null
 }
 
 export async function GET(request: Request) {

@@ -106,9 +106,9 @@ export function OrdersContent({ orders, productVariantLabels = {}, productImages
             <div className="grid grid-cols-1 gap-4">
                 {filtered.length > 0 ? (
                     filtered.map(order => (
-                        <Card key={order.orderId} className="hover:border-primary/50 transition-colors">
-                            <Link href={`/order/${order.orderId}`}>
-                                <div className="flex flex-col gap-4 p-6 sm:flex-row sm:items-center">
+                        <Card key={order.orderId} className="relative hover:border-primary/50 transition-colors">
+                            <div className="flex flex-col gap-4 p-6 sm:flex-row sm:items-center">
+                                <Link href={`/order/${order.orderId}`} className="flex flex-1 min-w-0 flex-col gap-4 sm:flex-row sm:items-center">
                                     <div className="h-12 w-12 rounded-lg flex items-center justify-center shrink-0 overflow-hidden">
                                         {!isPaymentOrder(order.productId) && order.productId && productImages[order.productId] ? (
                                             <NextImage unoptimized width={48} height={48}
@@ -133,26 +133,27 @@ export function OrdersContent({ orders, productVariantLabels = {}, productImages
                                             <span className="font-mono truncate">{order.orderId}</span>
                                             <ClientDate value={order.createdAt} />
                                         </div>
-                                        <div className="mt-2 flex flex-wrap items-center gap-2 sm:justify-end">
-                                            {order.canReview && !isPaymentOrder(order.productId) && (
-                                                <Link
-                                                    href={`/buy/${order.productId}#reviews`}
-                                                    onClick={(e) => e.stopPropagation()}
-                                                    className="shrink-0"
-                                                >
-                                                    <Button size="sm" variant="outline" className="gap-1">
-                                                        <Star className="h-3 w-3" />
-                                                        {t('orders.writeReview')}
-                                                    </Button>
-                                                </Link>
-                                            )}
-                                            <Badge variant={getStatusBadgeVariant(order.status)} className="capitalize shrink-0">
-                                                {getStatusText(order.status)}
-                                            </Badge>
-                                        </div>
                                     </div>
+                                </Link>
+                                <div className="flex flex-wrap items-center gap-2 sm:justify-end shrink-0">
+                                    {order.canReview && !isPaymentOrder(order.productId) && (
+                                        <Link
+                                            href={`/buy/${order.productId}#reviews`}
+                                            className="shrink-0"
+                                        >
+                                            <Button size="sm" variant="outline" className="gap-1">
+                                                <Star className="h-3 w-3" />
+                                                {t('orders.writeReview')}
+                                            </Button>
+                                        </Link>
+                                    )}
+                                    <Link href={`/order/${order.orderId}`} className="shrink-0">
+                                        <Badge variant={getStatusBadgeVariant(order.status)} className="capitalize shrink-0">
+                                            {getStatusText(order.status)}
+                                        </Badge>
+                                    </Link>
                                 </div>
-                            </Link>
+                            </div>
                         </Card>
                     ))
                 ) : (

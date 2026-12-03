@@ -423,7 +423,7 @@ export function CardsContent({ productId, productName, unusedCards, apiConfig, s
                             <div className="flex items-center justify-between pb-2 mb-2 border-b sticky top-0 bg-background z-10">
                                 <div className="flex items-center gap-2">
                                     <Checkbox
-                                        checked={selectedIds.length === selectable.length && unusedCards.length > 0}
+                                        checked={selectable.length > 0 && selectedIds.length === selectable.length}
                                         onCheckedChange={toggleSelectAll}
                                         id="select-all"
                                     />

@@ -90,15 +90,20 @@ export async function fetchRegistryShops() {
             limit: String(REGISTRY_PAGE_SIZE),
             offset: String(offset),
         })
-        const res = await fetch(`${baseUrl}/shops?${params.toString()}`, {
-            next: { revalidate: 300 },
-        })
-
-        if (!res.ok) {
-            return { items, error: `registry_error_${res.status}` }
+        let res: Response
+        let data: { items?: unknown; nextOffset?: unknown; hasMore?: unknown }
+        try {
+            res = await fetch(`${baseUrl}/shops?${params.toString()}`, {
+                next: { revalidate: 300 },
+                signal: AbortSignal.timeout(8_000),
+            })
+            if (!res.ok) {
+                return { items, error: `registry_error_${res.status}` }
+            }
+            data = await res.json()
+        } catch {
+            return { items, error: "registry_fetch_failed" }
         }
-
-        const data = await res.json()
         const pageItems = Array.isArray(data?.items) ? (data.items as RegistryShop[]) : []
         let newItemCount = 0
 

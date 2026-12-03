@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { eq } from 'drizzle-orm'
 import React from 'react'
 import { renderToString } from 'react-dom/server'
 import { fixture } from './database-fixture.mjs'
@@ -246,6 +247,199 @@ test('outbound URL checks block internal and metadata hosts', async t => {
         saveProductCardApiConfig('p-ssrf', { enabled: true, mode: 'stock', url: 'http://169.254.169.254/latest', token: '' }),
         /apiUrlInvalid/
     )
+})
+
+test('newer paid orders cannot deadlock older paid orders with partial reservations', async t => {
+    const f = await setup(t)
+    await f.db.insert(f.schema.products).values({ id: 'p-lock', name: 'Lock', price: '1' })
+    await f.db.insert(f.schema.loginUsers).values({ userId: 'u1', username: 'u1' })
+    await f.db.insert(f.schema.orders).values([
+        { orderId: 'order-a', productId: 'p-lock', productName: 'Lock', amount: '3', quantity: 3, status: 'paid', userId: 'u1', paidAt: new Date(1000), createdAt: new Date(1000) },
+        { orderId: 'order-b', productId: 'p-lock', productName: 'Lock', amount: '3', quantity: 3, status: 'paid', userId: 'u1', paidAt: new Date(2000), createdAt: new Date(2000) },
+    ])
+    await f.db.insert(f.schema.cards).values([
+        { productId: 'p-lock', cardKey: 'K1' },
+        { productId: 'p-lock', cardKey: 'K2' },
+    ])
+    const { fulfillPaidOrder, fulfillPendingOrders } = f.load('lib/fulfillment')
+    assert.equal((await fulfillPaidOrder('order-a')).delivered, false)
+    await f.db.insert(f.schema.cards).values([
+        { productId: 'p-lock', cardKey: 'K3' },
+        { productId: 'p-lock', cardKey: 'K4' },
+    ])
+    // Newer order B checks first when stock is still short for B; it must not lock K3/K4 away from A.
+    assert.equal((await fulfillPaidOrder('order-b')).delivered, false)
+    const recovered = await fulfillPendingOrders('p-lock')
+    assert.equal(recovered.delivered, 1)
+    const [a, b] = await f.db.select().from(f.schema.orders).orderBy(f.schema.orders.orderId)
+    assert.equal(a.status, 'delivered')
+    assert.equal(a.cardKey.split('\n').length, 3)
+    assert.equal(b.status, 'paid')
+})
+
+test('multiple broadcasts load without SQL errors and direct/broadcast read states do not collide on ID 1', async t => {
+    const f = fixture(t, { mocks: {
+        '@/lib/auth': { auth: async () => ({ user: { id: 'u-notif', username: 'u-notif', trustLevel: 1 } }) },
+    } })
+    await f.ready
+    await f.db.insert(f.schema.loginUsers).values({ userId: 'u-notif', username: 'u-notif' })
+    await f.db.insert(f.schema.userNotifications).values({
+        userId: 'u-notif', type: 'order_delivered', titleKey: 't', contentKey: 'c', isRead: false, createdAt: new Date(1000),
+    })
+    await f.db.insert(f.schema.broadcastMessages).values([
+        { title: 'B1', body: 'Body 1', createdAt: new Date(2000) },
+        { title: 'B2', body: 'Body 2', createdAt: new Date(3000) },
+        { title: 'B3', body: 'Body 3', createdAt: new Date(4000) },
+    ])
+    const actions = f.load('actions/user-notifications')
+    const list = await actions.getMyNotifications()
+    assert.equal(list.success, true)
+    assert.equal(list.items.filter(i => i.type === 'broadcast').length, 3)
+    assert.equal((await actions.getMyUnreadCount()).count, 4)
+
+    await actions.markNotificationRead(1, 'direct')
+    const afterDirect = await actions.getMyNotifications()
+    assert.equal(afterDirect.items.find(i => i.type !== 'broadcast' && i.id === 1).isRead, true)
+    assert.equal(afterDirect.items.find(i => i.type === 'broadcast' && i.id === 1).isRead, false)
+    assert.equal((await actions.getMyUnreadCount()).count, 3)
+})
+
+test('clearing user messages hides them from the user without bypassing rate limits or wiping admin inbox', async t => {
+    const f = fixture(t, { mocks: {
+        '@/lib/auth': { auth: async () => ({ user: { id: 'u-msg', username: 'u-msg', trustLevel: 1 } }) },
+        '@/lib/notifications': { notifyAdminUserMessage: async () => ({ success: true }) },
+    } })
+    await f.ready
+    await f.db.insert(f.schema.loginUsers).values({ userId: 'u-msg', username: 'u-msg' })
+    const msg = f.load('actions/user-messages')
+    for (let i = 0; i < 5; i++) {
+        assert.equal((await msg.sendUserMessage(`T${i}`, `B${i}`)).success, true)
+        assert.equal((await msg.clearMyMessages()).success, true)
+    }
+    const sixth = await msg.sendUserMessage('T5', 'B5')
+    assert.equal(sixth.success, false)
+    assert.equal(sixth.error, 'profile.messages.rateLimited')
+    assert.equal((await f.db.select().from(f.schema.userMessages)).length, 5)
+    assert.ok(Number(await f.queries.getSetting('user_messages_cleared_at:u-msg')) > 0)
+})
+
+test('getBuyPageMeta and submitReviewReply enforce product active state and visibility level', async t => {
+    let currentUser = { id: 'tl0', username: 'tl0', trustLevel: 0 }
+    const f = fixture(t, { mocks: {
+        '@/lib/auth': { auth: async () => currentUser ? { user: currentUser } : null },
+    } })
+    await f.ready
+    await f.db.insert(f.schema.loginUsers).values([
+        { userId: 'tl0', username: 'tl0' },
+        { userId: 'tl3', username: 'tl3' },
+    ])
+    await f.db.insert(f.schema.products).values([
+        { id: 'hidden', name: 'Hidden', price: '1', isActive: false, visibilityLevel: -1 },
+        { id: 'vip', name: 'VIP', price: '1', isActive: true, visibilityLevel: 3 },
+    ])
+    await f.db.insert(f.schema.reviews).values([
+        { productId: 'hidden', orderId: 'o1', userId: 'tl3', username: 'tl3', rating: 5, comment: 'SECRET-HIDDEN-REVIEW' },
+        { productId: 'vip', orderId: 'o2', userId: 'tl3', username: 'tl3', rating: 5, comment: 'SECRET-VIP-REVIEW' },
+    ])
+    const { getBuyPageMeta } = f.load('actions/buy')
+    const { submitReviewReply } = f.load('actions/reviews')
+    const [hiddenReview, vipReview] = await f.db.select().from(f.schema.reviews).orderBy(f.schema.reviews.id)
+
+    assert.equal((await getBuyPageMeta('hidden')).reviews.length, 0)
+    assert.equal((await getBuyPageMeta('vip')).reviews.length, 0)
+    assert.equal((await submitReviewReply(hiddenReview.id, 'hidden', 'hijack')).success, false)
+    assert.equal((await submitReviewReply(vipReview.id, 'vip', 'hijack')).success, false)
+
+    currentUser = { id: 'tl3', username: 'tl3', trustLevel: 3 }
+    assert.equal((await getBuyPageMeta('vip')).reviews.length, 1)
+    assert.equal((await getBuyPageMeta('hidden')).reviews.length, 0)
+    assert.equal((await submitReviewReply(vipReview.id, 'vip', 'legit reply')).success, true)
+})
+
+test('legacy cancelled point orders without return events trigger conflict; delivered/refunded orders with pending supplier requests can be deleted and preserve rejected refund history', async t => {
+    const f = await setup(t)
+    await f.db.insert(f.schema.products).values({ id: 'p-legacy', name: 'Legacy', price: '5' })
+    await f.db.insert(f.schema.loginUsers).values({ userId: 'u-legacy', username: 'u-legacy', points: 10 })
+    await f.db.insert(f.schema.orders).values([
+        { orderId: 'legacy-cancelled', productId: 'p-legacy', productName: 'Legacy', amount: '3.00', pointsUsed: 2, status: 'cancelled', userId: 'u-legacy' },
+        { orderId: 'refund-preserve', productId: 'p-legacy', productName: 'Legacy', amount: '5.00', status: 'paid', userId: 'u-legacy' },
+    ])
+    const { processOrderFulfillment } = f.load('lib/order-processing')
+    const result = await processOrderFulfillment('legacy-cancelled', 3, 'TRADE-LEGACY')
+    assert.equal(result.status, 'points_insufficient')
+    const conflicts = await f.db.select().from(f.schema.inventoryEvents)
+    assert.ok(conflicts.some(e => e.kind === 'payment_conflict' && e.orderId === 'legacy-cancelled'))
+
+    await f.db.insert(f.schema.refundRequests).values([
+        { orderId: 'refund-preserve', userId: 'u-legacy', status: 'rejected', reason: 'first' },
+        { orderId: 'refund-preserve', userId: 'u-legacy', status: 'pending', reason: 'second' },
+    ])
+    await f.db.insert(f.schema.supplierRequests).values({
+        requestId: 'sr-stale', orderId: 'refund-preserve', itemIndex: 0, serverUrl: 'https://supplier.example/cards', state: 'pending', createdAt: new Date(1000),
+    })
+    const { refundOrderInventory, deleteOrderInventory } = f.load('lib/order-transitions')
+    await refundOrderInventory('refund-preserve', false)
+    const reqs = await f.db.select().from(f.schema.refundRequests).orderBy(f.schema.refundRequests.id)
+    assert.equal(reqs[0].status, 'rejected')
+    assert.equal(reqs[1].status, 'processed')
+    await deleteOrderInventory('refund-preserve')
+    assert.equal((await f.db.select().from(f.schema.orders).where(eq(f.schema.orders.orderId, 'refund-preserve'))).length, 0)
+})
+
+test('epay query falls back on code != 1, callback strips retry suffix, and registry fetch degrades safely', async t => {
+    const f = fixture(t, { initialize: false, env: { MERCHANT_ID: 'M1', MERCHANT_KEY: 'K1', NEXT_PUBLIC_REGISTRY_URL: 'https://registry.example' } })
+    const queried = []
+    f.setFetch(async url => {
+        const u = new URL(url)
+        if (u.hostname === 'registry.example') throw new Error('network down')
+        const out = u.searchParams.get('out_trade_no')
+        queried.push(out)
+        if (out.includes('_retry')) return Response.json({ code: -1, msg: 'not found' })
+        return Response.json({ code: 1, status: 1, out_trade_no: out, trade_no: 'T-ORIG' })
+    })
+    const { queryOrderStatus } = f.load('lib/epay')
+    const status = await queryOrderStatus('ORD1', 'T-ORIG', 'ORD1_retry12345')
+    assert.equal(status.success, true)
+    assert.deepEqual(queried, ['ORD1_retry12345', 'ORD1'])
+
+    const { fetchRegistryShops } = f.load('lib/registry')
+    const reg = await fetchRegistryShops()
+    assert.equal(reg.items.length, 0)
+    assert.equal(reg.error, 'registry_fetch_failed')
+})
+
+test('point deduction avoids float rounding loss on decimal prices and inventory events do not starve fresh events', async t => {
+    const f = fixture(t, { env: { MERCHANT_ID: 'M1', MERCHANT_KEY: 'K1' }, mocks: {
+        '@/lib/auth': { auth: async () => ({ user: { id: 'u-pts', username: 'u-pts', trustLevel: 2 } }) },
+        'next/headers': { cookies: async () => ({ get() {}, set() {} }) },
+    } })
+    await f.ready
+    await f.db.insert(f.schema.loginUsers).values({ userId: 'u-pts', username: 'u-pts', points: 100 })
+    await f.db.insert(f.schema.products).values({ id: 'p-dec', name: 'Dec', price: '0.29', maxPointsDiscount: '0.29', isShared: true })
+    await f.db.insert(f.schema.cards).values({ productId: 'p-dec', cardKey: 'SHARED-DEC' })
+    const checkout = await f.load('actions/checkout').createOrder('p-dec', 100, '', true)
+    assert.equal(checkout.success, true)
+    assert.equal(checkout.isZeroPrice, true)
+    const [order] = await f.db.select().from(f.schema.orders)
+    assert.equal(order.pointsUsed, 29)
+    assert.equal(Number(order.amount), 0)
+
+    // Failing notification events exhaust after max attempts instead of starving the queue forever.
+    await f.queries.setSetting('telegram_enabled', 'true')
+    await f.queries.setSetting('telegram_bot_token', 'BOT')
+    await f.queries.setSetting('telegram_chat_id', 'CHAT')
+    await f.queries.setSetting('expiry_alert_minutes', '')
+    await f.db.insert(f.schema.cards).values({ productId: 'p-dec', cardKey: 'SOON-EXP', expiresAt: new Date(Date.now() + 10 * 60_000) })
+    const events = f.load('lib/inventory-events')
+    assert.equal((await events.enqueueExpiryAlerts()).queued, 1)
+    f.setFetch(async () => new Response(null, { status: 500 }))
+    await f.db.insert(f.schema.inventoryEvents).values({
+        eventId: 'expiry:stuck', kind: 'expiry', productId: 'p-dec', attempts: 19, createdAt: new Date(1), nextAttemptAt: new Date(0),
+        data: JSON.stringify({ name: 'Dec', count: 1, expiresAt: Date.now() + 60_000 }),
+    })
+    await events.processInventoryEvents(10)
+    const stuck = await f.db.query.inventoryEvents.findFirst({ where: eq(f.schema.inventoryEvents.eventId, 'expiry:stuck') })
+    assert.ok(stuck.completedAt)
 })
 
 test('shop logo saving and /favicon route neutralize SVG XSS, non-image responses, and SSRF targets', async t => {

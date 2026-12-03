@@ -230,6 +230,12 @@ export function BuyContent({
     }, [displayProduct.id, galleryImages])
 
     useEffect(() => {
+        setQuantity(1)
+        setWarningConfirmed(false)
+        setShowWarningDialog(false)
+    }, [displayProduct.id])
+
+    useEffect(() => {
         let cancelled = false
 
         const loadMeta = async () => {

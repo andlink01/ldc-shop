@@ -46,28 +46,30 @@ export async function checkOrderStatus(orderId: string) {
     }
 
     try {
-        // Use the latest payment ID (retry ID) if available, otherwise fallback to orderId
-        const tradeNoToCheck = order.currentPaymentId || orderId
-        const result = await queryOrderStatus(tradeNoToCheck)
+        // Check the latest payment ID first, then fall back to the original order ID if they differ.
+        const candidates = order.currentPaymentId && order.currentPaymentId !== orderId
+            ? [order.currentPaymentId, orderId]
+            : [orderId]
 
-        if (result.success && result.status === 1) { // 1 = Paid
-            // trade_no might be in result.data or result.trade_no?
-            // queryOrderStatus returns { ..., data: fullResponse }
+        for (const tradeNoToCheck of candidates) {
+            const result = await queryOrderStatus(tradeNoToCheck)
 
-            const tradeNo = result.data?.trade_no || result.data?.transaction_id
-            const cents = moneyCents(result.data?.money)
-            if (typeof tradeNo !== 'string' || !tradeNo.trim() || cents === null || cents <= 0) {
-                return { success: false, error: 'order.paymentVerificationFailed' }
+            if (result.success && result.status === 1) { // 1 = Paid
+                const tradeNo = result.data?.trade_no || result.data?.transaction_id
+                const cents = moneyCents(result.data?.money)
+                if (typeof tradeNo !== 'string' || !tradeNo.trim() || cents === null || cents <= 0) {
+                    return { success: false, error: 'order.paymentVerificationFailed' }
+                }
+
+                await processOrderFulfillment(orderId, cents / 100, tradeNo, tradeNoToCheck)
+
+                revalidatePath(`/order/${orderId}`)
+                const refreshed = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId), columns: { status: true } })
+                return { success: true, status: refreshed?.status || order.status }
             }
-
-            await processOrderFulfillment(orderId, cents / 100, tradeNo, tradeNoToCheck)
-
-            revalidatePath(`/order/${orderId}`)
-            const refreshed = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId), columns: { status: true } })
-            return { success: true, status: refreshed?.status || order.status }
         }
 
-        return { success: false, status: 'pending' }
+        return { success: false, status: order.status || 'pending' }
 
     } catch (e) {
         console.error("Check order status failed", e)

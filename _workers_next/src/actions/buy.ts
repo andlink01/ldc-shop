@@ -67,10 +67,26 @@ function toIsoString(value: Date | string | null): string | null {
 }
 
 export async function getBuyPageMeta(productId: string): Promise<BuyPageMeta> {
-    const id = productId.trim()
+    const id = typeof productId === 'string' ? productId.trim() : ''
     if (!id) return { ...EMPTY_BUY_META }
 
     const session = await auth()
+    try {
+        await ensureDatabaseInitialized()
+        const product = await db.query.products.findFirst({
+            where: eq(products.id, id),
+            columns: { isActive: true, visibilityLevel: true },
+        })
+        if (!product || product.isActive === false) return { ...EMPTY_BUY_META }
+        const visibilityLevel = Number(product.visibilityLevel ?? -1)
+        if (visibilityLevel >= 0) {
+            if (!session?.user?.id) return { ...EMPTY_BUY_META }
+            const trustLevel = Math.max(0, Number.isFinite(Number(session.user.trustLevel)) ? Number(session.user.trustLevel) : 0)
+            if (visibilityLevel > trustLevel) return { ...EMPTY_BUY_META }
+        }
+    } catch {
+        return { ...EMPTY_BUY_META }
+    }
 
     const [rawReviews, rating, emailSettings] = await Promise.all([
         getProductReviews(id).catch(() => []),

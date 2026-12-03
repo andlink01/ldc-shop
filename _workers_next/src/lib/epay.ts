@@ -40,7 +40,10 @@ export async function queryOrderStatus(orderId: string, tradeNo?: string, paymen
             if (res.status === 404) { unmatched = 'Payment query HTTP 404'; continue }
             if (!res.ok) return { success: false as const, error: `Payment query HTTP ${res.status}` }
             const data = await res.json()
-            if (!data || (data.code !== 1 && data.code !== '1')) return { success: false as const, error: 'Payment server rejected the query' }
+            if (!data || (data.code !== 1 && data.code !== '1')) {
+                if (merchantOrderNos.length > 1) { unmatched = 'Payment server rejected the query'; continue }
+                return { success: false as const, error: 'Payment server rejected the query' }
+            }
 
             const status = typeof data.status === 'number' ? data.status : typeof data.status === 'string' && /^\d+$/.test(data.status) ? Number(data.status) : NaN
             if (!Number.isSafeInteger(status)

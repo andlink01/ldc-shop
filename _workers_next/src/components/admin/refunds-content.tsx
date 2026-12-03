@@ -48,7 +48,9 @@ export function AdminRefundsContent({ requests }: { requests: AdminRefundRequest
 
   const handle = async (id: number, action: 'approve' | 'reject') => {
     if (processingRef.current === id) return
-    const note = prompt(t('admin.refunds.adminNotePrompt')) || ''
+    const rawNote = prompt(t('admin.refunds.adminNotePrompt'))
+    if (rawNote === null) return
+    const note = rawNote.trim()
     try {
       processingRef.current = id
       setProcessingId(id)

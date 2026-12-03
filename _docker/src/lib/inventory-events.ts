@@ -12,13 +12,15 @@ export function scheduleInventoryEvents() {
     try { after(() => processInventoryEvents()) } catch { /* Cron processes durable events if no request context exists. */ }
 }
 
+const MAX_NOTIFICATION_ATTEMPTS = 20
+
 export async function processInventoryEvents(limit = 10) {
     await ensureDatabaseInitialized()
     const now = Date.now()
     const due = await db.select({ eventId: inventoryEvents.eventId }).from(inventoryEvents).where(and(
         isNull(inventoryEvents.completedAt), lte(inventoryEvents.nextAttemptAt, new Date(now)),
         or(isNull(inventoryEvents.leaseUntil), lte(inventoryEvents.leaseUntil, new Date(now))),
-    )).orderBy(asc(inventoryEvents.createdAt)).limit(Math.min(50, Math.max(1, limit)))
+    )).orderBy(asc(inventoryEvents.nextAttemptAt), asc(inventoryEvents.attempts), asc(inventoryEvents.createdAt)).limit(Math.min(50, Math.max(1, limit)))
     let completed = 0
     for (const { eventId } of due) {
         const token = crypto.randomUUID()
@@ -111,7 +113,8 @@ export async function processInventoryEvents(limit = 10) {
                 if (!done) error = 'expiry_notification_failed'
             } else { done = true }
         } catch { error = 'inventory_event_failed' }
-        await save({ completedAt: done ? new Date() : null, error, leaseToken: null, leaseUntil: null,
+        const exhausted = !done && event.kind !== 'supplier' && event.attempts >= MAX_NOTIFICATION_ATTEMPTS
+        await save({ completedAt: (done || exhausted) ? new Date() : null, error, leaseToken: null, leaseUntil: null,
             nextAttemptAt: new Date(Date.now() + Math.min(1_800_000, 30_000 * 2 ** Math.min(event.attempts, 6))) })
         if (done) completed++
     }
@@ -122,7 +125,8 @@ export async function enqueueExpiryAlerts() {
     await ensureDatabaseInitialized()
     const settings = await getNotificationSettings()
     if (!settings.telegramEnabled && !settings.barkEnabled) return { queued: 0 }
-    const configured = Number(await getSetting('expiry_alert_minutes') ?? '60')
+    const rawMinutes = (await getSetting('expiry_alert_minutes'))?.trim()
+    const configured = Number(rawMinutes ? rawMinutes : '60')
     const minutes = Number.isInteger(configured) && configured >= 0 && configured <= 10_080 ? configured : 60
     if (!minutes) return { queued: 0 }
     const now = Date.now()

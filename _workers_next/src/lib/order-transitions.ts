@@ -62,7 +62,12 @@ export async function refundOrderInventory(orderId: string, reclaim: boolean, re
         params: [orderId, Number(reclaim), eventId, token],
     }, {
         sql: `UPDATE refund_requests SET status = 'processed', processed_at = ?, updated_at = ? WHERE order_id = ?
+            AND COALESCE(status, 'pending') IN ('pending', 'approved')
             AND EXISTS (SELECT 1 FROM orders WHERE order_id = ? AND status = 'refunded')`, params: [now, now, orderId, orderId],
+    }, {
+        sql: `UPDATE supplier_requests SET state = 'cancelled', lease_token = NULL, lease_until = NULL
+            WHERE order_id = ? AND state = 'pending' AND (lease_until IS NULL OR lease_until <= ?)
+            AND EXISTS (SELECT 1 FROM orders WHERE order_id = ? AND status = 'refunded')`, params: [orderId, now, orderId],
     }])
     if (requireNoActiveRefund) {
         const order = await db.query.orders.findFirst({ where: eq(orders.orderId, orderId), columns: { status: true } })
@@ -82,10 +87,11 @@ export async function deleteOrderInventory(orderId: string) {
             AND NOT EXISTS (SELECT 1 FROM inventory_events r WHERE r.order_id = orders.order_id AND r.kind = 'refund_request'
                 AND (r.lease_until > ? OR (orders.status != 'refunded' AND
                     CASE WHEN json_valid(r.data) = 1 THEN COALESCE(json_extract(r.data, '$.state'), '') ELSE 'unknown' END NOT IN ('ready', 'retryable'))))
-            AND NOT EXISTS (SELECT 1 FROM supplier_requests s WHERE s.order_id = orders.order_id AND s.state = 'pending')
+            AND NOT EXISTS (SELECT 1 FROM supplier_requests s WHERE s.order_id = orders.order_id AND s.state = 'pending'
+                AND (orders.status = 'paid' OR s.lease_until > ?))
             AND NOT EXISTS (SELECT 1 FROM refund_requests r WHERE r.order_id = orders.order_id AND COALESCE(r.status, 'pending') IN ('pending', 'approved'))
             AND NOT EXISTS (SELECT 1 FROM inventory_events p WHERE p.order_id = orders.order_id AND p.kind = 'payment_conflict')`,
-        params: [eventId, token, now, now, orderId, now],
+        params: [eventId, token, now, now, orderId, now, now],
     }, {
         // Only pending orders still hold a point deduction. Completed, cancelled and refunded orders must not credit it again.
         sql: `UPDATE login_users SET points = points + COALESCE((SELECT points_used FROM orders WHERE order_id = ? AND status = 'pending'), 0)
