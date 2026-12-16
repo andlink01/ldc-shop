@@ -131,10 +131,11 @@ export function OrderContent({ order, canViewKey, isOwner, refundRequest }: Orde
         // Check immediately
         check()
 
-        // Poll every 3s for 1 minute (20 times)
+        // Poll every 3s for 1 minute while pending, or up to 2 minutes while paid and awaiting supplier delivery.
+        const maxAttempts = order.status === 'paid' ? 40 : 20
         let attempts = 0
         intervalId = setInterval(() => {
-            if (attempts > 20 || stopped) {
+            if (attempts > maxAttempts || stopped) {
                 stopPolling()
                 return
             }

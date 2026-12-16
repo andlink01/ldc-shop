@@ -14,6 +14,20 @@ export function scheduleInventoryEvents() {
 
 const MAX_NOTIFICATION_ATTEMPTS = 20
 
+export function nextInventoryEventDelayMs(kind: string, error: string | null, attempts: number): number {
+    if (kind === 'supplier') {
+        if (error === 'supplier_request_in_progress') return 5_000
+        if (error === 'supplier_processing' || error === 'supplier_waiting_for_cards') {
+            if (attempts <= 1) return 5_000
+            if (attempts === 2) return 10_000
+            if (attempts === 3) return 15_000
+            if (attempts === 4) return 30_000
+            return Math.min(1_800_000, 30_000 * 2 ** Math.min(attempts - 4, 6))
+        }
+    }
+    return Math.min(1_800_000, 30_000 * 2 ** Math.min(attempts, 6))
+}
+
 export async function processInventoryEvents(limit = 10) {
     await ensureDatabaseInitialized()
     const now = Date.now()
@@ -115,7 +129,7 @@ export async function processInventoryEvents(limit = 10) {
         } catch { error = 'inventory_event_failed' }
         const exhausted = !done && event.kind !== 'supplier' && event.attempts >= MAX_NOTIFICATION_ATTEMPTS
         await save({ completedAt: (done || exhausted) ? new Date() : null, error, leaseToken: null, leaseUntil: null,
-            nextAttemptAt: new Date(Date.now() + Math.min(1_800_000, 30_000 * 2 ** Math.min(event.attempts, 6))) })
+            nextAttemptAt: new Date(Date.now() + nextInventoryEventDelayMs(event.kind, error, event.attempts)) })
         if (done) completed++
     }
     return { checked: due.length, completed }

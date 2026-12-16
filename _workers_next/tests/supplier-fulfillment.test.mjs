@@ -232,3 +232,31 @@ test('expired procured cards report supplier_cards_expired without repurchasing 
     assert.equal(calls, 2)
     assert.equal((await f.db.select().from(f.schema.orders))[0].status, 'delivered')
 })
+
+test('supplier HTTP 202 processing uses short initial retry backoff while errors keep exponential backoff', async t => {
+    const f = await setup(t)
+    const events = f.load('lib/inventory-events')
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_processing', 1), 5_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_processing', 2), 10_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_processing', 3), 15_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_processing', 4), 30_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_processing', 5), 60_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_processing', 10), 1_800_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_waiting_for_cards', 1), 5_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_request_in_progress', 3), 5_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_blocked', 1), 60_000)
+    assert.equal(events.nextInventoryEventDelayMs('supplier', 'supplier_http_503', 1), 60_000)
+    assert.equal(events.nextInventoryEventDelayMs('payment', 'payment_notification_failed', 1), 60_000)
+
+    await paid(f, 'fast-retry')
+    f.setFetch(async (_, options) => {
+        const body = JSON.parse(options.body)
+        return Response.json({ success: true, requestId: body.requestId, status: 'processing' }, { status: 202 })
+    })
+    const before = Date.now()
+    await events.processInventoryEvents(10)
+    const row = (await f.db.select().from(f.schema.inventoryEvents)).find(item => item.eventId === 'supplier:fast-retry')
+    assert.equal(row.error, 'supplier_processing')
+    const delayMs = new Date(row.nextAttemptAt).getTime() - before
+    assert.ok(delayMs >= 4_000 && delayMs <= 10_000, `expected ~5s backoff after first 202, got ${delayMs}ms`)
+})
